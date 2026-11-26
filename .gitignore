@@ -1,0 +1,16 @@
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Node / test artifacts
+node_modules/
+npm-debug.log*
+coverage/
+.tmp/
+tmp/
+test-results/
+.chrome-profile*/
+
+# Chrome private keys & packed crx (never commit private keys)
+*.pem
+*.crx
