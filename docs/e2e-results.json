@@ -1,0 +1,99 @@
+{
+  "executedAt": "2026-11-26T09:21:11.097Z",
+  "chromeBinary": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "isolatedProfileUsed": true,
+  "totalChecks": 15,
+  "passedChecks": 15,
+  "results": [
+    {
+      "id": 1,
+      "name": "添加、编辑、删除网站规则",
+      "passed": true,
+      "details": "成功通过 URL 规范化添加 alpha.test、编辑配置并删除临时规则"
+    },
+    {
+      "id": 2,
+      "name": "域名及子域名精确匹配",
+      "passed": true,
+      "details": "关闭子域名时保留 sub.alpha.test，开启包含子域名后精确清理 sub.alpha.test 且不伤及 badalpha.test"
+    },
+    {
+      "id": 3,
+      "name": "相似域名不会被错误清理",
+      "passed": true,
+      "details": "badalpha.test 历史记录与缓存完整保留"
+    },
+    {
+      "id": 4,
+      "name": "关闭指定网站最后一个标签页后自动清理",
+      "passed": true,
+      "details": "自动触发 tab_close 清理，删除 2 条历史记录且缓存状态为 cleaned"
+    },
+    {
+      "id": 5,
+      "name": "同一网站存在多个标签页时不提前清理",
+      "passed": true,
+      "details": "关闭第 1 个标签页后仍保留 2 条 alpha.test 历史记录"
+    },
+    {
+      "id": 6,
+      "name": "多浏览器窗口正确处理",
+      "passed": true,
+      "details": "跨两个独立 Chrome 窗口检测打开标签页，未提前误清理"
+    },
+    {
+      "id": 7,
+      "name": "指定网站浏览历史被删除",
+      "passed": true,
+      "details": "Chrome History 中 alpha.test 记录数为 0"
+    },
+    {
+      "id": 8,
+      "name": "非指定网站历史记录及缓存保持不变",
+      "passed": true,
+      "details": "keep.test 历史记录保留，且静态资源命中本地 HTTP Cache（服务端请求次数保持为 1）"
+    },
+    {
+      "id": 9,
+      "name": "Cookies、LocalStorage、IndexedDB 等登录相关数据保持不变",
+      "passed": true,
+      "details": "alpha.test 清理后持久化 Cookie、会话 Cookie、LocalStorage 与 IndexedDB 凭证全部保留，同时 HTTP Cache 已刷新"
+    },
+    {
+      "id": 10,
+      "name": "浏览器正常退出及重新启动后的补偿清理",
+      "passed": true,
+      "details": "浏览器退出重启后自动完成 graceful-exit.test 清理（触发器：startup_compensation）"
+    },
+    {
+      "id": 11,
+      "name": "浏览器强制退出后的补偿清理",
+      "passed": true,
+      "details": "模拟 SIGKILL 强退后重启 Chrome，自动触发 startup_compensation 清空遗留历史与缓存"
+    },
+    {
+      "id": 12,
+      "name": "Service Worker 重启后的状态恢复",
+      "passed": true,
+      "details": "终止后台 Service Worker 后关闭标签页，SW 自动唤醒并从持久化状态恢复完成清理"
+    },
+    {
+      "id": 13,
+      "name": "全局暂停后不执行任何自动清理",
+      "passed": true,
+      "details": "关闭总开关后访问并关闭 paused.test，未触发任何自动清理，历史记录完整保留"
+    },
+    {
+      "id": 14,
+      "name": "API 执行失败时不会触发全局清理",
+      "passed": true,
+      "details": "缓存 API 抛错时安全返回 failed 且空 Origin 自动跳过，keep.test 历史记录零受影响"
+    },
+    {
+      "id": 15,
+      "name": "重复事件、并发清理及任务去重",
+      "passed": true,
+      "details": "并发关闭 4 个同域标签页后合并执行 1 次清理（删除 4 条历史记录）"
+    }
+  ]
+}

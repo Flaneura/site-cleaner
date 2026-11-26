@@ -4,6 +4,10 @@
 
 ## [0.1.0] - 开发中 (2026-11-26)
 
+### Phase 5 - 安全审计、自动化测试与真实 Chrome 端到端验证
+- 新增静态安全与权限审计测试 `tests/security/security-audit.test.mjs`，验证最小权限、零 `host_permissions`、零外部请求及禁用清理 API 零引用，输出 `docs/SECURITY_AUDIT.md`。
+- 新增真实 Chrome 端到端验收测试套件 `tests/e2e/run-chrome-e2e.mjs`（使用独立临时 Profile 与本地多域名测试服务），100% 通过全部 15 项必测验收指标（含 HTTP Cache 精确刷新验证、Cookie/LocalStorage/IndexedDB 登录保留、跨窗口标签页、Service Worker 终止唤醒恢复、正常退出与 `SIGKILL` 强退重启补偿），输出 `docs/TEST_REPORT.md` 与 `docs/e2e-results.json`。
+
 ### Phase 4 - 设置页面、清理日志、导入导出与国际化
 - 实现 `options/options.html`、`options.css`、`options.js`：提供完整的网站规则管理表格（域名、启用、子域名、History、Cache、最近清理时间、立即清理、编辑弹窗、删除）及「立即清理全部已配置网站」入口。
 - 实现自动清理模式（模式 A / B / C）配置、脱敏日志查看／清空／停用面板及配置 JSON 合并导入／覆盖导入／导出。
