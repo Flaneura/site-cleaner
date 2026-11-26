@@ -1,0 +1,466 @@
+import {
+  CACHE_STATUS,
+  LIMITS,
+  TASK_STATUS
+} from './constants.js';
+import {
+  isHostnameMatchingRule,
+  isValidRuleHostname,
+  normalizeDomainInput,
+  parseHttpUrl,
+  validateOriginForRule
+} from './domain.js';
+import {
+  getObservedOriginsForRule,
+  markRuleCleaned,
+  pruneObservedOriginsForRule,
+  recordCleanupResult
+} from './storage.js';
+
+const DELETE_CONCURRENCY = 20;
+
+/**
+ * Validates that a rule object is safe to execute against.
+ * Fail-closed: any ambiguity immediately aborts before touching browser APIs.
+ */
+export function assertSafeRule(rule) {
+  if (!rule || typeof rule !== 'object' || typeof rule.domain !== 'string') {
+    return { ok: false, reason: 'Invalid rule object' };
+  }
+  const norm = normalizeDomainInput(rule.domain);
+  if (!norm.valid || norm.domain !== rule.domain || !isValidRuleHostname(rule.domain)) {
+    return { ok: false, reason: 'Malformed or non-canonical rule domain' };
+  }
+  return { ok: true };
+}
+
+/**
+ * Scans Chrome history across all time (`startTime: 0`) using cursor pagination (`endTime`),
+ * overcoming the default 24-hour window and 100-item `maxResults` limit of `chrome.history.search`.
+ *
+ * Returns strictly matching URLs (exact strings from HistoryItem) and their canonical HTTP(S) origins.
+ */
+export async function scanMatchingHistoryForRule(
+  rule,
+  {
+    customChrome,
+    batchSize = LIMITS.HISTORY_SEARCH_BATCH_SIZE,
+    maxPages = LIMITS.MAX_HISTORY_PAGES
+  } = {}
+) {
+  const api = customChrome || globalThis.chrome;
+  const safety = assertSafeRule(rule);
+  if (!safety.ok) {
+    throw new Error(`Fail-closed history scan aborted: ${safety.reason}`);
+  }
+
+  const inspectedUrls = new Set();
+  const matchedUrls = new Set();
+  const discoveredOrigins = new Set();
+
+  let cursorEndTime = Date.now() + 60_000;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const items = await api.history.search({
+      text: rule.domain,
+      startTime: 0,
+      endTime: cursorEndTime,
+      maxResults: batchSize
+    });
+
+    if (!Array.isArray(items) || items.length === 0) {
+      break;
+    }
+
+    let minVisitTime = Infinity;
+    let newUnseenInBatch = 0;
+
+    for (const item of items) {
+      if (typeof item?.lastVisitTime === 'number' && item.lastVisitTime < minVisitTime) {
+        minVisitTime = item.lastVisitTime;
+      }
+
+      const rawUrl = item?.url;
+      if (typeof rawUrl !== 'string' || !rawUrl) {
+        continue;
+      }
+
+      if (!inspectedUrls.has(rawUrl)) {
+        inspectedUrls.add(rawUrl);
+        newUnseenInBatch += 1;
+
+        const parsed = parseHttpUrl(rawUrl);
+        if (parsed && isHostnameMatchingRule(parsed.hostname, rule)) {
+          matchedUrls.add(rawUrl);
+          if (validateOriginForRule(parsed.origin, rule)) {
+            discoveredOrigins.add(parsed.origin);
+          }
+        }
+      }
+    }
+
+    if (items.length < batchSize || minVisitTime === Infinity) {
+      break;
+    }
+
+    if (newUnseenInBatch === 0) {
+      // Every item in this full page had the exact same timestamp and was already inspected
+      const nextEnd = minVisitTime - 1;
+      if (nextEnd < 0) break;
+      cursorEndTime = nextEnd;
+    } else {
+      cursorEndTime = minVisitTime;
+    }
+  }
+
+  return {
+    matchedUrls: Array.from(matchedUrls),
+    discoveredOrigins: Array.from(discoveredOrigins)
+  };
+}
+
+async function deleteUrlsInBatches(urls, api) {
+  let deletedCount = 0;
+  const errors = [];
+
+  for (let i = 0; i < urls.length; i += DELETE_CONCURRENCY) {
+    const slice = urls.slice(i, i + DELETE_CONCURRENCY);
+    const settled = await Promise.allSettled(
+      slice.map((url) => api.history.deleteUrl({ url }))
+    );
+    for (const item of settled) {
+      if (item.status === 'fulfilled') {
+        deletedCount += 1;
+      } else {
+        errors.push(item.reason?.message || String(item.reason));
+      }
+    }
+  }
+
+  return { deletedCount, errors };
+}
+
+/**
+ * Deletes all browsing history entries strictly matching `rule`.
+ * Never calls `deleteAll()`, `deleteRange()`, or `browsingData.removeHistory()`.
+ */
+export async function cleanHistoryForRule(
+  rule,
+  {
+    prefetchedUrls = null,
+    customChrome,
+    batchSize = LIMITS.HISTORY_SEARCH_BATCH_SIZE,
+    maxPages = LIMITS.MAX_HISTORY_PAGES
+  } = {}
+) {
+  const api = customChrome || globalThis.chrome;
+  const safety = assertSafeRule(rule);
+  if (!safety.ok) {
+    return {
+      ok: false,
+      deletedCount: 0,
+      discoveredOrigins: [],
+      errorMessage: `Fail-closed: ${safety.reason}`
+    };
+  }
+
+  try {
+    let urlsToDelete = prefetchedUrls;
+    let discoveredOrigins = [];
+
+    if (!Array.isArray(urlsToDelete)) {
+      const scan = await scanMatchingHistoryForRule(rule, { customChrome: api, batchSize, maxPages });
+      urlsToDelete = scan.matchedUrls;
+      discoveredOrigins = scan.discoveredOrigins;
+    }
+
+    const firstPass = await deleteUrlsInBatches(urlsToDelete, api);
+    let totalDeleted = firstPass.deletedCount;
+    const allErrors = [...firstPass.errors];
+
+    // Verification pass in case >batchSize entries shared an identical millisecond timestamp
+    if (urlsToDelete.length >= batchSize && firstPass.errors.length === 0) {
+      const verifyScan = await scanMatchingHistoryForRule(rule, {
+        customChrome: api,
+        batchSize,
+        maxPages: Math.max(2, Math.floor(maxPages / 4))
+      });
+      for (const origin of verifyScan.discoveredOrigins) {
+        if (!discoveredOrigins.includes(origin)) {
+          discoveredOrigins.push(origin);
+        }
+      }
+      if (verifyScan.matchedUrls.length > 0) {
+        const secondPass = await deleteUrlsInBatches(verifyScan.matchedUrls, api);
+        totalDeleted += secondPass.deletedCount;
+        allErrors.push(...secondPass.errors);
+      }
+    }
+
+    return {
+      ok: allErrors.length === 0,
+      deletedCount: totalDeleted,
+      discoveredOrigins,
+      errorMessage: allErrors.length > 0 ? allErrors[0] : null
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      deletedCount: 0,
+      discoveredOrigins: [],
+      errorMessage: err?.message || String(err)
+    };
+  }
+}
+
+/**
+ * Cleans HTTP Cache ONLY (`{ cache: true }`) for strictly validated, non-empty target origins.
+ * Fail-closed guarantees:
+ * 1. Never executes if `origins` is empty.
+ * 2. Every origin is validated against `rule` (`http:` / `https:` + strict hostname match).
+ * 3. DataTypeSet is frozen to `{ cache: true }` (never touches cookies, localStorage, indexedDB, cacheStorage, etc.).
+ * 4. Never falls back to global cache removal if the API call fails.
+ */
+export async function cleanHttpCacheForRule(
+  rule,
+  candidateOrigins = [],
+  { customChrome } = {}
+) {
+  const api = customChrome || globalThis.chrome;
+  const safety = assertSafeRule(rule);
+  if (!safety.ok) {
+    return {
+      ok: false,
+      cacheStatus: CACHE_STATUS.FAILED,
+      cleanedOrigins: [],
+      errorMessage: `Fail-closed: ${safety.reason}`
+    };
+  }
+
+  if (!rule.cleanCache) {
+    return {
+      ok: true,
+      cacheStatus: CACHE_STATUS.SKIPPED_DISABLED,
+      cleanedOrigins: [],
+      errorMessage: null
+    };
+  }
+
+  const uniqueValidOrigins = [];
+  const seen = new Set();
+  for (const origin of candidateOrigins) {
+    if (typeof origin === 'string' && !seen.has(origin) && validateOriginForRule(origin, rule)) {
+      seen.add(origin);
+      uniqueValidOrigins.push(origin);
+    }
+  }
+
+  if (uniqueValidOrigins.length === 0) {
+    return {
+      ok: true,
+      cacheStatus: CACHE_STATUS.SKIPPED_NO_ORIGINS,
+      cleanedOrigins: [],
+      errorMessage: null
+    };
+  }
+
+  const removalOptions = Object.freeze({
+    origins: Object.freeze([...uniqueValidOrigins])
+  });
+  const dataToRemove = Object.freeze({
+    cache: true
+  });
+
+  // Explicit runtime fail-closed guard
+  if (!Array.isArray(removalOptions.origins) || removalOptions.origins.length === 0) {
+    return {
+      ok: false,
+      cacheStatus: CACHE_STATUS.FAILED,
+      cleanedOrigins: [],
+      errorMessage: 'Fail-closed: target origins cannot be empty'
+    };
+  }
+  if (Object.keys(dataToRemove).length !== 1 || dataToRemove.cache !== true) {
+    return {
+      ok: false,
+      cacheStatus: CACHE_STATUS.FAILED,
+      cleanedOrigins: [],
+      errorMessage: 'Fail-closed: forbidden DataTypeSet'
+    };
+  }
+
+  try {
+    await api.browsingData.remove(removalOptions, dataToRemove);
+    return {
+      ok: true,
+      cacheStatus: CACHE_STATUS.CLEANED,
+      cleanedOrigins: uniqueValidOrigins,
+      errorMessage: null
+    };
+  } catch (err) {
+    // NEVER degrade to global cache cleanup on error
+    return {
+      ok: false,
+      cacheStatus: CACHE_STATUS.FAILED,
+      cleanedOrigins: [],
+      errorMessage: err?.message || String(err)
+    };
+  }
+}
+
+/**
+ * Collects currently open tab origins matching `rule` across all browser windows.
+ */
+async function getOpenMatchingOrigins(rule, api) {
+  try {
+    const tabs = await api.tabs.query({});
+    const origins = [];
+    for (const tab of tabs) {
+      const parsed = parseHttpUrl(tab?.url || tab?.pendingUrl || '');
+      if (parsed && validateOriginForRule(parsed.origin, rule)) {
+        origins.push(parsed.origin);
+      }
+    }
+    return origins;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Executes a complete cleanup pipeline (History + HTTP Cache) for a single rule
+ * (either a stored rule or a validated one-time ad-hoc rule), updates metadata, and writes sanitized log.
+ */
+export async function executeRuleCleanup(
+  rule,
+  {
+    trigger,
+    extraOrigins = [],
+    persistRuleMetadata = true,
+    customChrome,
+    batchSize = LIMITS.HISTORY_SEARCH_BATCH_SIZE,
+    maxPages = LIMITS.MAX_HISTORY_PAGES
+  } = {}
+) {
+  const api = customChrome || globalThis.chrome;
+  const safety = assertSafeRule(rule);
+  if (!safety.ok) {
+    const failedLog = await recordCleanupResult({
+      domain: rule?.domain || 'unknown',
+      trigger: trigger || 'unknown',
+      deletedHistoryCount: 0,
+      cacheStatus: CACHE_STATUS.FAILED,
+      status: TASK_STATUS.FAILED,
+      errorMessage: `Fail-closed: ${safety.reason}`
+    }, api);
+    return failedLog;
+  }
+
+  if (!rule.cleanHistory && !rule.cleanCache) {
+    const skippedLog = await recordCleanupResult({
+      domain: rule.domain,
+      trigger: trigger || 'unknown',
+      deletedHistoryCount: 0,
+      cacheStatus: CACHE_STATUS.SKIPPED_DISABLED,
+      status: TASK_STATUS.SKIPPED,
+      errorMessage: null
+    }, api);
+    return skippedLog;
+  }
+
+  let scanResult = { matchedUrls: [], discoveredOrigins: [] };
+  let historyScanError = null;
+
+  // Scan history upfront when either History cleanup or Cache origin discovery needs it
+  try {
+    scanResult = await scanMatchingHistoryForRule(rule, {
+      customChrome: api,
+      batchSize,
+      maxPages
+    });
+  } catch (err) {
+    historyScanError = err?.message || String(err);
+  }
+
+  const [storedOrigins, openTabOrigins] = await Promise.all([
+    rule.id ? getObservedOriginsForRule(rule, api) : Promise.resolve([]),
+    getOpenMatchingOrigins(rule, api)
+  ]);
+
+  const candidateOrigins = [
+    ...storedOrigins,
+    ...openTabOrigins,
+    ...extraOrigins,
+    ...scanResult.discoveredOrigins
+  ];
+
+  // Step 1: History cleanup
+  let historyOk = true;
+  let deletedHistoryCount = 0;
+  let historyError = null;
+
+  if (rule.cleanHistory) {
+    if (historyScanError) {
+      historyOk = false;
+      historyError = historyScanError;
+    } else {
+      const histRes = await cleanHistoryForRule(rule, {
+        prefetchedUrls: scanResult.matchedUrls,
+        customChrome: api,
+        batchSize,
+        maxPages
+      });
+      historyOk = histRes.ok;
+      deletedHistoryCount = histRes.deletedCount;
+      historyError = histRes.errorMessage;
+      for (const origin of histRes.discoveredOrigins) {
+        if (!candidateOrigins.includes(origin)) {
+          candidateOrigins.push(origin);
+        }
+      }
+    }
+  }
+
+  // Step 2: HTTP Cache cleanup
+  const cacheRes = await cleanHttpCacheForRule(rule, candidateOrigins, { customChrome: api });
+
+  if (cacheRes.ok && cacheRes.cleanedOrigins.length > 0 && rule.id && persistRuleMetadata) {
+    // Keep origins that are still open in active tabs; prune closed cleaned origins
+    await pruneObservedOriginsForRule(rule.id, cacheRes.cleanedOrigins, openTabOrigins, api);
+  }
+
+  // Compute overall status accurately
+  const enabledStepsCount = (rule.cleanHistory ? 1 : 0) + (rule.cleanCache ? 1 : 0);
+  const succeededStepsCount = (rule.cleanHistory && historyOk ? 1 : 0) + (rule.cleanCache && cacheRes.ok ? 1 : 0);
+
+  let overallStatus;
+  if (succeededStepsCount === enabledStepsCount) {
+    overallStatus = TASK_STATUS.SUCCESS;
+  } else if (succeededStepsCount > 0) {
+    overallStatus = TASK_STATUS.PARTIAL;
+  } else {
+    overallStatus = TASK_STATUS.FAILED;
+  }
+
+  const combinedErrors = [historyError, cacheRes.errorMessage].filter(Boolean).join('; ') || null;
+  const finishedAt = Date.now();
+
+  if (rule.id && persistRuleMetadata) {
+    await markRuleCleaned(rule.id, overallStatus, finishedAt, api);
+  }
+
+  const logEntry = await recordCleanupResult({
+    timestamp: finishedAt,
+    domain: rule.domain,
+    trigger: trigger || 'unknown',
+    deletedHistoryCount,
+    cacheStatus: cacheRes.cacheStatus,
+    status: overallStatus,
+    errorMessage: combinedErrors
+  }, api);
+
+  return {
+    ...logEntry,
+    cleanedOriginsCount: cacheRes.cleanedOrigins.length
+  };
+}

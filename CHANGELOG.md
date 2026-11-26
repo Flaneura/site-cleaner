@@ -4,6 +4,11 @@
 
 ## [0.1.0] - 开发中 (2026-11-26)
 
+### Phase 2 - History 与 HTTP Cache 精确清理引擎
+- 实现 `core/cleaner.js`：采用 `startTime: 0` 与 `endTime` 分页游标全量检索匹配历史记录并逐条调用 `chrome.history.deleteUrl()`，突破默认 24 小时及 100 条查询限制。
+- 实现精确 Origin 聚合与校验：自动区分 `http:` / `https:`、子域名及自定义端口，仅向 `chrome.browsingData.remove({ origins }, { cache: true })` 传递已验证非空 Origin。
+- 落实 Fail-Closed 保护：空 Origin 自动跳过缓存删除，API 异常时隔离错误并报告 `partial` / `failed` 状态，绝不降级为全局清理。
+
 ### Phase 1 - 域名规则管理、存储层与基础 Popup UI
 - 实现 `core/domain.js`：支持标准域名、URL、端口、路径、IDN Punycode 自动转换及严格的 `hostname` / `origin` 边界校验，杜绝字符串包含误匹配与 IPv4 后缀伪子域误判。
 - 实现 `core/storage.js`：基于 `chrome.storage.local` 提供串行写锁保护的规则增删改查、已访问 Origin 记录、脱敏日志（上限 100 条）与配置导入导出能力。

@@ -13,9 +13,9 @@
 - [x] 构建 Manifest V3 骨架、扩展图标及支持中英文与浅色/深色模式的基础 Popup 页面
 
 ### Phase 2：History 和 Cache 精确清理引擎
-- [ ] 实现基于 `chrome.history.search()` 分页游标与 `chrome.history.deleteUrl()` 的全量精确历史清理器
-- [ ] 实现已访问匹配 Origin 追踪器与基于 `chrome.browsingData.remove({ origins }, { cache: true })` 的 HTTP Cache 清理器
-- [ ] 落实 Fail-Closed 保护机制（空 Origin 拦截、严禁全局清理 API、错误隔离与部分完成状态报告）
+- [x] 实现基于 `chrome.history.search()` 分页游标与 `chrome.history.deleteUrl()` 的全量精确历史清理器
+- [x] 实现已访问匹配 Origin 追踪器与基于 `chrome.browsingData.remove({ origins }, { cache: true })` 的 HTTP Cache 清理器
+- [x] 落实 Fail-Closed 保护机制（空 Origin 拦截、严禁全局清理 API、错误隔离与部分完成状态报告）
 
 ### Phase 3：自动清理、事件监听、持久化任务及启动补偿机制
 - [ ] 实现跨窗口标签页状态持久化追踪（兼容 Service Worker 30 秒空闲休眠与唤醒恢复）
