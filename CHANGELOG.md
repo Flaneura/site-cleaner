@@ -2,7 +2,11 @@
 
 本项目的所有版本变更均记录于此文件。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
 
-## [0.1.0] - 开发中 (2026-11-26)
+## [0.1.0] - 2026-11-26
+
+### Phase 6 - 发布 v0.1.0 与可安装扩展包构建
+- 新增打包脚本 `scripts/package-extension.mjs`，构建可直接解压通过 Chrome 开发者模式加载的发布包 `SiteCleaner-v0.1.0.zip`。
+- 新增已知技术限制专章文档 `docs/KNOWN_LIMITATIONS.md`，完成全部交付文档核查并打上 `v0.1.0` 版本标签。
 
 ### Phase 5 - 安全审计、自动化测试与真实 Chrome 端到端验证
 - 新增静态安全与权限审计测试 `tests/security/security-audit.test.mjs`，验证最小权限、零 `host_permissions`、零外部请求及禁用清理 API 零引用，输出 `docs/SECURITY_AUDIT.md`。
