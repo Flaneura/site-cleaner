@@ -1,0 +1,605 @@
+import {
+  TASK_STATUS,
+  TRIGGER_REASONS
+} from './constants.js';
+import { executeRuleCleanup } from './cleaner.js';
+import {
+  findMatchingRulesForHostname,
+  isUrlMatchingRule,
+  normalizeDomainInput,
+  parseHttpUrl,
+  validateOriginForRule
+} from './domain.js';
+import {
+  checkAndMarkBrowserSessionBoot,
+  getRules,
+  getSettings,
+  mutateTrackingState
+} from './storage.js';
+
+function makeTaskId(ruleId) {
+  return `task_${ruleId}`;
+}
+
+/**
+ * Central event-driven coordinator for Site Cleaner.
+ * Designed for Manifest V3 Service Workers:
+ * - Stateless across 30s idle terminations (persists tab map, session dirty flags, and pending tasks).
+ * - Uses `chrome.storage.session` boot marker to distinguish SW wakeups from fresh browser startups.
+ * - Coalesces concurrent/duplicate triggers per rule so simultaneous tab closes run once.
+ */
+export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
+  const api = customChrome || globalThis.chrome;
+  let readyPromise = null;
+  const inFlightByRule = new Map(); // key (ruleId or adhoc:domain) -> { promise, originsSet }
+
+  /**
+   * Enqueues a persistent pending task (for crash/shutdown resilience), deduplicates concurrent runs
+   * for the same rule, executes cleanup, and clears pending/dirty state on completion.
+   */
+  async function scheduleRuleCleanup(
+    rule,
+    {
+      trigger,
+      extraOrigins = [],
+      persistTask = true,
+      persistRuleMetadata = true
+    } = {}
+  ) {
+    const dedupeKey = rule.id || `adhoc:${rule.domain}:${Boolean(rule.includeSubdomains)}`;
+    const validExtraOrigins = extraOrigins.filter((o) => validateOriginForRule(o, rule));
+
+    // Coalesce duplicate concurrent triggers (e.g. closing a window with 5 tabs of the same site)
+    const existingInFlight = inFlightByRule.get(dedupeKey);
+    if (existingInFlight) {
+      const unseenOrigins = validExtraOrigins.filter((o) => !existingInFlight.originsSet.has(o));
+      for (const o of unseenOrigins) {
+        existingInFlight.originsSet.add(o);
+      }
+      const firstResult = await existingInFlight.promise;
+      // Only run a lightweight follow-up if a brand-new origin arrived after the in-flight run started
+      if (unseenOrigins.length > 0 && rule.cleanCache) {
+        return scheduleRuleCleanup(rule, {
+          trigger,
+          extraOrigins: unseenOrigins,
+          persistTask,
+          persistRuleMetadata
+        });
+      }
+      return firstResult;
+    }
+
+    const originsSet = new Set(validExtraOrigins);
+    const taskId = rule.id ? makeTaskId(rule.id) : null;
+
+    const runPromise = (async () => {
+      if (persistTask && taskId) {
+        await mutateTrackingState((state) => {
+          const prevTask = state.pendingTasks[taskId];
+          const mergedOrigins = Array.from(new Set([
+            ...(prevTask?.origins || []),
+            ...originsSet
+          ]));
+          state.pendingTasks[taskId] = {
+            taskId,
+            ruleId: rule.id,
+            domain: rule.domain,
+            includeSubdomains: Boolean(rule.includeSubdomains),
+            cleanHistory: Boolean(rule.cleanHistory),
+            cleanCache: Boolean(rule.cleanCache),
+            origins: mergedOrigins,
+            trigger,
+            createdAt: prevTask?.createdAt || Date.now()
+          };
+        }, api);
+      }
+
+      const result = await executeRuleCleanup(rule, {
+        trigger,
+        extraOrigins: Array.from(originsSet),
+        persistRuleMetadata,
+        customChrome: api,
+        ...cleanerOptions
+      });
+
+      if (taskId) {
+        // Check if any tabs for this rule are STILL open right now (e.g. manual clean while browsing, or restored tab)
+        const stillOpen = await hasOpenMatchingTab(rule, null);
+        await mutateTrackingState((state) => {
+          if (result.status === TASK_STATUS.SUCCESS) {
+            delete state.pendingTasks[taskId];
+            if (!stillOpen) {
+              delete state.sessionDirty[rule.id];
+            }
+          }
+        }, api);
+      }
+
+      return result;
+    })();
+
+    inFlightByRule.set(dedupeKey, { promise: runPromise, originsSet });
+    try {
+      return await runPromise;
+    } finally {
+      inFlightByRule.delete(dedupeKey);
+    }
+  }
+
+  async function hasOpenMatchingTab(rule, excludeTabId = null) {
+    const tabs = await api.tabs.query({});
+    for (const tab of tabs) {
+      if (excludeTabId !== null && tab.id === excludeTabId) {
+        continue;
+      }
+      const rawUrl = tab.url || tab.pendingUrl || '';
+      if (rawUrl && isUrlMatchingRule(rawUrl, rule)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function recordTabIntoState(state, tab, rules) {
+    if (!tab || typeof tab.id !== 'number') return;
+    const rawUrl = tab.url || tab.pendingUrl || '';
+    const parsed = parseHttpUrl(rawUrl);
+    const key = String(tab.id);
+
+    if (!parsed) {
+      delete state.tabState[key];
+      return;
+    }
+
+    state.tabState[key] = {
+      tabId: tab.id,
+      windowId: tab.windowId ?? null,
+      url: parsed.url,
+      origin: parsed.origin,
+      hostname: parsed.hostname,
+      updatedAt: Date.now()
+    };
+
+    const matchingRules = findMatchingRulesForHostname(parsed.hostname, rules, { onlyEnabled: true });
+    for (const rule of matchingRules) {
+      if (validateOriginForRule(parsed.origin, rule)) {
+        const list = Array.isArray(state.observedOrigins[rule.id]) ? state.observedOrigins[rule.id] : [];
+        if (!list.includes(parsed.origin)) {
+          state.observedOrigins[rule.id] = [...list, parsed.origin].slice(-200);
+        }
+      }
+      state.sessionDirty[rule.id] = {
+        ruleId: rule.id,
+        domain: rule.domain,
+        markedAt: Date.now()
+      };
+    }
+  }
+
+  /**
+   * Initializes tracking state and performs startup recovery if this is a fresh browser boot
+   * (or resumes interrupted mid-flight tasks if SW woke up within the same browser session).
+   */
+  async function initializeInternal() {
+    const [{ isFreshBrowserBoot }, settings, rules, openTabs] = await Promise.all([
+      checkAndMarkBrowserSessionBoot(api),
+      getSettings(api),
+      getRules(api),
+      api.tabs.query({}).catch(() => [])
+    ]);
+
+    const rulesById = new Map(rules.map((r) => [r.id, r]));
+
+    if (isFreshBrowserBoot) {
+      // Fresh browser startup (after normal exit, Cmd+Q, or crash/kill -9)
+      const compensationTargets = await mutateTrackingState((state) => {
+        const prevTabs = Object.values(state.tabState || {});
+        const prevDirtyIds = Object.keys(state.sessionDirty || {});
+        const prevPendingTasks = Object.values(state.pendingTasks || {});
+
+        // Collect extra origins from tabs that were open when the previous browser session exited/crashed
+        const extraOriginsByRuleId = new Map();
+        const ruleIdsToCompensate = new Set();
+
+        for (const task of prevPendingTasks) {
+          if (task?.ruleId) {
+            ruleIdsToCompensate.add(task.ruleId);
+            extraOriginsByRuleId.set(task.ruleId, [...(task.origins || [])]);
+          }
+        }
+
+        if (settings.modeBrowserClose) {
+          for (const ruleId of prevDirtyIds) {
+            ruleIdsToCompensate.add(ruleId);
+          }
+          for (const prevTab of prevTabs) {
+            if (!prevTab?.hostname) continue;
+            const matched = findMatchingRulesForHostname(prevTab.hostname, rules, { onlyEnabled: true });
+            for (const r of matched) {
+              ruleIdsToCompensate.add(r.id);
+              if (prevTab.origin && validateOriginForRule(prevTab.origin, r)) {
+                const arr = extraOriginsByRuleId.get(r.id) || [];
+                if (!arr.includes(prevTab.origin)) arr.push(prevTab.origin);
+                extraOriginsByRuleId.set(r.id, arr);
+              }
+            }
+          }
+        }
+
+        // Rebuild current session tabState & sessionDirty cleanly from open/restored tabs
+        state.tabState = {};
+        state.sessionDirty = {};
+        for (const tab of openTabs) {
+          recordTabIntoState(state, tab, rules);
+        }
+
+        const targets = [];
+        for (const ruleId of ruleIdsToCompensate) {
+          const rule = rulesById.get(ruleId);
+          if (rule && rule.enabled) {
+            targets.push({
+              rule,
+              extraOrigins: extraOriginsByRuleId.get(ruleId) || []
+            });
+          } else {
+            delete state.pendingTasks[makeTaskId(ruleId)];
+          }
+        }
+        return targets;
+      }, api);
+
+      // Respect Global Pause strictly: NO automatic cleanup when globalEnabled is false
+      if (settings.globalEnabled && compensationTargets.length > 0) {
+        for (const target of compensationTargets) {
+          await scheduleRuleCleanup(target.rule, {
+            trigger: TRIGGER_REASONS.STARTUP_COMPENSATION,
+            extraOrigins: target.extraOrigins,
+            persistTask: true
+          });
+        }
+      }
+    } else {
+      // Service Worker woke up after idle termination within the SAME running browser session.
+      // IMPORTANT: Do NOT delete missing tabState entries here so an incoming `tabs.onRemoved` event
+      // that caused this wakeup can still read the closed tab's last URL!
+      const interruptedTasks = await mutateTrackingState((state) => {
+        for (const tab of openTabs) {
+          recordTabIntoState(state, tab, rules);
+        }
+        return Object.values(state.pendingTasks || {});
+      }, api);
+
+      if (settings.globalEnabled && interruptedTasks.length > 0) {
+        for (const task of interruptedTasks) {
+          const rule = rulesById.get(task.ruleId);
+          if (rule && rule.enabled) {
+            await scheduleRuleCleanup(rule, {
+              trigger: task.trigger || TRIGGER_REASONS.STARTUP_COMPENSATION,
+              extraOrigins: task.origins || [],
+              persistTask: true
+            });
+          }
+        }
+      }
+    }
+  }
+
+  function ensureReady() {
+    if (!readyPromise) {
+      readyPromise = initializeInternal().catch((err) => {
+        readyPromise = null;
+        throw err;
+      });
+    }
+    return readyPromise;
+  }
+
+  async function handleTabCreated(tab) {
+    await ensureReady();
+    if (!tab || typeof tab.id !== 'number') return;
+    const rules = await getRules(api);
+    await mutateTrackingState((state) => {
+      recordTabIntoState(state, tab, rules);
+    }, api);
+  }
+
+  async function handleTabUpdated(tabId, changeInfo, tab) {
+    await ensureReady();
+    // Only react when URL changes or page finishes/starts loading with a concrete URL
+    const candidateUrl = changeInfo?.url || tab?.url || '';
+    if (!changeInfo?.url && changeInfo?.status !== 'loading' && changeInfo?.status !== 'complete') {
+      return;
+    }
+
+    const [settings, rules] = await Promise.all([
+      getSettings(api),
+      getRules(api)
+    ]);
+
+    const prevRecord = await mutateTrackingState((state) => {
+      const prev = state.tabState[String(tabId)] || null;
+      const mergedTab = {
+        id: tabId,
+        windowId: tab?.windowId ?? prev?.windowId ?? null,
+        url: candidateUrl
+      };
+      recordTabIntoState(state, mergedTab, rules);
+      return prev;
+    }, api);
+
+    // Mode B: Clean when leaving a configured site in this tab (if no other open tab still visits it)
+    if (!settings.globalEnabled || !settings.modeLeaveSite || !prevRecord?.hostname) {
+      return;
+    }
+
+    // Only trigger domain leave when committed URL actually moved away from previous hostname
+    const nextParsed = parseHttpUrl(candidateUrl);
+    if (nextParsed && nextParsed.hostname === prevRecord.hostname) {
+      return;
+    }
+
+    const prevRules = findMatchingRulesForHostname(prevRecord.hostname, rules, { onlyEnabled: true });
+    for (const rule of prevRules) {
+      // If user navigated from example.com to sub.example.com and rule has includeSubdomains=true, still on same rule!
+      if (nextParsed && isUrlMatchingRule(nextParsed.url, rule)) {
+        continue;
+      }
+      const otherTabOpen = await hasOpenMatchingTab(rule, tabId);
+      if (!otherTabOpen) {
+        await scheduleRuleCleanup(rule, {
+          trigger: TRIGGER_REASONS.DOMAIN_LEAVE,
+          extraOrigins: prevRecord.origin ? [prevRecord.origin] : [],
+          persistTask: true
+        });
+      }
+    }
+  }
+
+  async function handleTabReplaced(addedTabId, removedTabId) {
+    await ensureReady();
+    const rules = await getRules(api);
+    let newTab = null;
+    try {
+      newTab = await api.tabs.get(addedTabId);
+    } catch {
+      newTab = null;
+    }
+    await mutateTrackingState((state) => {
+      delete state.tabState[String(removedTabId)];
+      if (newTab) {
+        recordTabIntoState(state, newTab, rules);
+      }
+    }, api);
+  }
+
+  async function handleTabRemoved(tabId, removeInfo = {}) {
+    await ensureReady();
+    const closedRecord = await mutateTrackingState((state) => {
+      const key = String(tabId);
+      const prev = state.tabState[key] || null;
+      delete state.tabState[key];
+      return prev;
+    }, api);
+
+    if (!closedRecord?.hostname) {
+      return;
+    }
+
+    const [settings, rules] = await Promise.all([
+      getSettings(api),
+      getRules(api)
+    ]);
+
+    if (!settings.globalEnabled) {
+      return;
+    }
+
+    const matchingRules = findMatchingRulesForHostname(closedRecord.hostname, rules, { onlyEnabled: true });
+    if (matchingRules.length === 0) {
+      return;
+    }
+
+    const isWindowClosing = Boolean(removeInfo?.isWindowClosing);
+
+    for (const rule of matchingRules) {
+      const otherTabOpen = await hasOpenMatchingTab(rule, tabId);
+      if (otherTabOpen) {
+        continue;
+      }
+
+      if (settings.modeCloseLastTab) {
+        await scheduleRuleCleanup(rule, {
+          trigger: TRIGGER_REASONS.TAB_CLOSE,
+          extraOrigins: closedRecord.origin ? [closedRecord.origin] : [],
+          persistTask: true
+        });
+      } else if (isWindowClosing && settings.modeBrowserClose) {
+        await scheduleRuleCleanup(rule, {
+          trigger: TRIGGER_REASONS.BROWSER_CLOSE,
+          extraOrigins: closedRecord.origin ? [closedRecord.origin] : [],
+          persistTask: true
+        });
+      }
+    }
+  }
+
+  async function handleWindowRemoved(_windowId) {
+    await ensureReady();
+    const [settings, rules, remainingWindows] = await Promise.all([
+      getSettings(api),
+      getRules(api),
+      api.windows.getAll().catch(() => [])
+    ]);
+
+    if (!settings.globalEnabled || !settings.modeBrowserClose) {
+      return;
+    }
+
+    // When the last Chrome window closes, immediately flush all session-dirty enabled rules
+    if (remainingWindows.length === 0) {
+      const rulesById = new Map(rules.map((r) => [r.id, r]));
+      const dirtyIds = await mutateTrackingState((state) => Object.keys(state.sessionDirty || {}), api);
+
+      for (const ruleId of dirtyIds) {
+        const rule = rulesById.get(ruleId);
+        if (rule && rule.enabled) {
+          await scheduleRuleCleanup(rule, {
+            trigger: TRIGGER_REASONS.BROWSER_CLOSE,
+            persistTask: true
+          });
+        }
+      }
+    }
+  }
+
+  async function handleRuntimeStartup() {
+    // Force fresh initialization check when profile starts
+    readyPromise = null;
+    await ensureReady();
+  }
+
+  async function handleMessage(message) {
+    await ensureReady();
+    const type = message?.type;
+
+    if (type === 'SC_PING') {
+      const settings = await getSettings(api);
+      return { ok: true, settings };
+    }
+
+    if (type === 'SC_CLEAN_RULE') {
+      const rules = await getRules(api);
+      const rule = rules.find((r) => r.id === message.ruleId);
+      if (!rule) {
+        return { ok: false, errorCode: 'RULE_NOT_FOUND' };
+      }
+      const extraOrigins = message.extraOrigin ? [message.extraOrigin] : [];
+      const result = await scheduleRuleCleanup(rule, {
+        trigger: message.trigger || TRIGGER_REASONS.MANUAL_RULE,
+        extraOrigins,
+        persistTask: true,
+        persistRuleMetadata: true
+      });
+      return { ok: true, result };
+    }
+
+    if (type === 'SC_CLEAN_ADHOC_SITE') {
+      const norm = normalizeDomainInput(message.domain || '');
+      if (!norm.valid) {
+        return { ok: false, errorCode: norm.errorCode };
+      }
+      const cleanHistory = Boolean(message.cleanHistory);
+      const cleanCache = Boolean(message.cleanCache);
+      if (!cleanHistory && !cleanCache) {
+        return { ok: false, errorCode: 'NO_CLEAN_TARGET_SELECTED' };
+      }
+      const adhocRule = {
+        id: null,
+        domain: norm.domain,
+        enabled: true,
+        includeSubdomains: Boolean(message.includeSubdomains),
+        cleanHistory,
+        cleanCache
+      };
+      const extraOrigins = message.origin ? [message.origin] : [];
+      const result = await scheduleRuleCleanup(adhocRule, {
+        trigger: message.trigger || TRIGGER_REASONS.MANUAL_CURRENT,
+        extraOrigins,
+        persistTask: false,
+        persistRuleMetadata: false
+      });
+      return { ok: true, result };
+    }
+
+    if (type === 'SC_CLEAN_ALL_RULES') {
+      const rules = await getRules(api);
+      const enabledRules = rules.filter((r) => r.enabled);
+      if (enabledRules.length === 0) {
+        return { ok: false, errorCode: 'NO_ENABLED_RULES' };
+      }
+
+      let totalDeletedHistory = 0;
+      let successCount = 0;
+      let partialOrFailedCount = 0;
+
+      for (const rule of enabledRules) {
+        const res = await scheduleRuleCleanup(rule, {
+          trigger: TRIGGER_REASONS.MANUAL_ALL_RULES,
+          persistTask: true,
+          persistRuleMetadata: true
+        });
+        totalDeletedHistory += res.deletedHistoryCount || 0;
+        if (res.status === TASK_STATUS.SUCCESS || res.status === TASK_STATUS.SKIPPED) {
+          successCount += 1;
+        } else {
+          partialOrFailedCount += 1;
+        }
+      }
+
+      return {
+        ok: true,
+        summary: {
+          totalRules: enabledRules.length,
+          successCount,
+          partialOrFailedCount,
+          totalDeletedHistory
+        }
+      };
+    }
+
+    if (type === 'SC_SYNC_TABS') {
+      const [rules, openTabs] = await Promise.all([
+        getRules(api),
+        api.tabs.query({}).catch(() => [])
+      ]);
+      await mutateTrackingState((state) => {
+        for (const tab of openTabs) {
+          recordTabIntoState(state, tab, rules);
+        }
+      }, api);
+      return { ok: true };
+    }
+
+    return { ok: false, error: 'Unsupported message type' };
+  }
+
+  function registerListeners() {
+    api.runtime.onStartup.addListener(() =>
+      handleRuntimeStartup().catch((err) => console.error('[SiteCleaner] onStartup error:', err))
+    );
+    api.tabs.onCreated.addListener((tab) =>
+      handleTabCreated(tab).catch((err) => console.error('[SiteCleaner] onCreated error:', err))
+    );
+    api.tabs.onUpdated.addListener((tabId, changeInfo, tab) =>
+      handleTabUpdated(tabId, changeInfo, tab).catch((err) => console.error('[SiteCleaner] onUpdated error:', err))
+    );
+    api.tabs.onReplaced.addListener((addedTabId, removedTabId) =>
+      handleTabReplaced(addedTabId, removedTabId).catch((err) => console.error('[SiteCleaner] onReplaced error:', err))
+    );
+    api.tabs.onRemoved.addListener((tabId, removeInfo) =>
+      handleTabRemoved(tabId, removeInfo).catch((err) => console.error('[SiteCleaner] onRemoved error:', err))
+    );
+    api.windows.onRemoved.addListener((windowId) =>
+      handleWindowRemoved(windowId).catch((err) => console.error('[SiteCleaner] windows.onRemoved error:', err))
+    );
+    api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+      handleMessage(message)
+        .then((res) => sendResponse(res))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+      return true;
+    });
+  }
+
+  return {
+    ensureReady,
+    scheduleRuleCleanup,
+    handleTabCreated,
+    handleTabUpdated,
+    handleTabReplaced,
+    handleTabRemoved,
+    handleWindowRemoved,
+    handleRuntimeStartup,
+    handleMessage,
+    registerListeners
+  };
+}

@@ -1,0 +1,242 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { TRIGGER_REASONS } from '../../extension/core/constants.js';
+import { createCoordinator } from '../../extension/core/coordinator.js';
+import { addRule, getLogs, updateSettings } from '../../extension/core/storage.js';
+import { createMockChrome } from '../helpers/mock-chrome.mjs';
+
+test('Mode A: cleans only when last matching tab across multiple windows closes, and survives SW idle restart', async () => {
+  const mockChrome = createMockChrome({
+    windows: [{ id: 1 }, { id: 2 }],
+    history: [
+      { url: 'https://example.com/page1', lastVisitTime: Date.now() - 5000 },
+      { url: 'https://example.com/page2', lastVisitTime: Date.now() - 3000 },
+      { url: 'https://keep.org/home', lastVisitTime: Date.now() - 2000 }
+    ]
+  });
+
+  await addRule({ domain: 'example.com' }, mockChrome);
+
+  // SW Instance #1 boots and tracks two tabs across Window 1 and Window 2
+  const sw1 = createCoordinator({ customChrome: mockChrome });
+  sw1.registerListeners();
+  await sw1.ensureReady();
+
+  await mockChrome.__test.emitTabUpdated(
+    101,
+    { url: 'https://example.com/page1', status: 'complete' },
+    { id: 101, windowId: 1, url: 'https://example.com/page1' }
+  );
+  await mockChrome.__test.emitTabUpdated(
+    202,
+    { url: 'https://example.com/page2', status: 'complete' },
+    { id: 202, windowId: 2, url: 'https://example.com/page2' }
+  );
+
+  // Close Tab 101 in Window 1 -> Tab 202 in Window 2 is still open -> MUST NOT clean yet!
+  await mockChrome.__test.emitTabRemoved(101, { windowId: 1, isWindowClosing: false });
+  assert.equal(mockChrome.__test.calls.browsingDataRemove.length, 0);
+  assert.equal(mockChrome.__test.getHistory().length, 3);
+
+  // Simulate Service Worker 30-second idle termination (SW1 killed, session storage kept!)
+  mockChrome.__test.resetListeners();
+  const sw2 = createCoordinator({ customChrome: mockChrome });
+  sw2.registerListeners();
+  // Simulate Tab 202 removed from browser right as SW2 wakes up!
+  await mockChrome.__test.emitTabRemoved(202, { windowId: 2, isWindowClosing: false });
+
+  // Now last tab closed -> example.com cleaned, keep.org untouched!
+  assert.equal(mockChrome.__test.calls.browsingDataRemove.length, 1);
+  assert.deepEqual(mockChrome.__test.calls.browsingDataRemove[0], {
+    options: { origins: ['https://example.com'] },
+    dataToRemove: { cache: true }
+  });
+  const remainingHistory = mockChrome.__test.getHistory();
+  assert.equal(remainingHistory.length, 1);
+  assert.equal(remainingHistory[0].url, 'https://keep.org/home');
+});
+
+test('Mode B: cleans when navigating away to another domain with no other matching tab open', async () => {
+  const mockChrome = createMockChrome({
+    history: [
+      { url: 'https://app.alpha.com/dashboard', lastVisitTime: Date.now() - 4000 },
+      { url: 'https://beta.com/welcome', lastVisitTime: Date.now() - 1000 }
+    ]
+  });
+
+  await addRule({ domain: 'alpha.com', includeSubdomains: true }, mockChrome);
+  await updateSettings({ modeLeaveSite: true }, mockChrome);
+
+  const sw = createCoordinator({ customChrome: mockChrome });
+  sw.registerListeners();
+  await sw.ensureReady();
+
+  // Visit app.alpha.com
+  await mockChrome.__test.emitTabUpdated(
+    1,
+    { url: 'https://app.alpha.com/dashboard', status: 'complete' },
+    { id: 1, windowId: 1, url: 'https://app.alpha.com/dashboard' }
+  );
+
+  // Navigate within same subdomain-enabled rule (docs.alpha.com) -> MUST NOT trigger Mode B
+  await mockChrome.__test.emitTabUpdated(
+    1,
+    { url: 'https://docs.alpha.com/guide', status: 'complete' },
+    { id: 1, windowId: 1, url: 'https://docs.alpha.com/guide' }
+  );
+  assert.equal(mockChrome.__test.calls.browsingDataRemove.length, 0);
+
+  // Navigate away to beta.com -> triggers Mode B!
+  await mockChrome.__test.emitTabUpdated(
+    1,
+    { url: 'https://beta.com/welcome', status: 'complete' },
+    { id: 1, windowId: 1, url: 'https://beta.com/welcome' }
+  );
+
+  assert.equal(mockChrome.__test.calls.browsingDataRemove.length, 1);
+  assert.deepEqual(
+    new Set(mockChrome.__test.calls.browsingDataRemove[0].options.origins),
+    new Set(['https://app.alpha.com', 'https://docs.alpha.com'])
+  );
+  const logs = await getLogs(mockChrome);
+  assert.equal(logs[0].trigger, TRIGGER_REASONS.DOMAIN_LEAVE);
+});
+
+test('Mode C: compensates on next browser startup after force-quit / crash (kill -9) and handles tab restore', async () => {
+  const mockChrome = createMockChrome({
+    history: [
+      { url: 'http://crash-test.org:8080/secret', lastVisitTime: Date.now() - 10000 },
+      { url: 'https://untouched.org/', lastVisitTime: Date.now() - 5000 }
+    ]
+  });
+
+  await addRule({ domain: 'crash-test.org' }, mockChrome);
+  // Turn OFF Mode A so only Mode C is responsible for cleanup!
+  await updateSettings({ modeCloseLastTab: false, modeBrowserClose: true }, mockChrome);
+
+  const swBeforeCrash = createCoordinator({ customChrome: mockChrome });
+  swBeforeCrash.registerListeners();
+  await swBeforeCrash.ensureReady();
+
+  // User opens http://crash-test.org:8080/secret
+  await mockChrome.__test.emitTabUpdated(
+    77,
+    { url: 'http://crash-test.org:8080/secret', status: 'complete' },
+    { id: 77, windowId: 1, url: 'http://crash-test.org:8080/secret' }
+  );
+
+  // Simulate sudden force-quit / crash (kill -9): NO onRemoved / windows.onRemoved fires,
+  // and `chrome.storage.session` is wiped when browser process dies!
+  mockChrome.__test.resetListeners();
+  mockChrome.__test.clearSessionMemory();
+  // Simulate Chrome restarting with restored tab 88 on crash-test.org
+  mockChrome.__test.setTabs([
+    { id: 88, windowId: 1, url: 'http://crash-test.org:8080/restored' }
+  ]);
+
+  const swAfterRestart = createCoordinator({ customChrome: mockChrome });
+  swAfterRestart.registerListeners();
+  await swAfterRestart.ensureReady();
+
+  // Startup compensation MUST have cleaned crash-test.org history and HTTP cache!
+  assert.equal(mockChrome.__test.calls.browsingDataRemove.length, 1);
+  assert.deepEqual(mockChrome.__test.calls.browsingDataRemove[0], {
+    options: { origins: ['http://crash-test.org:8080'] },
+    dataToRemove: { cache: true }
+  });
+  assert.deepEqual(
+    mockChrome.__test.getHistory().map((h) => h.url),
+    ['https://untouched.org/']
+  );
+  const logs = await getLogs(mockChrome);
+  assert.equal(logs[0].trigger, TRIGGER_REASONS.STARTUP_COMPENSATION);
+
+  // AND the restored tab 88 must still be tracked in the new session (Mode A enabled later cleans it on close!)
+  await updateSettings({ modeCloseLastTab: true }, mockChrome);
+  mockChrome.__test.setTabs([]);
+  await swAfterRestart.handleTabRemoved(88, { windowId: 1, isWindowClosing: false });
+  assert.equal(mockChrome.__test.calls.browsingDataRemove.length, 2);
+});
+
+test('Global Pause prevents all automatic cleanups (Mode A, Mode B, Mode C startup), while manual clean still works', async () => {
+  const mockChrome = createMockChrome({
+    history: [{ url: 'https://paused-site.com/a', lastVisitTime: Date.now() - 2000 }]
+  });
+
+  const { rule } = await addRule({ domain: 'paused-site.com' }, mockChrome);
+  await updateSettings({
+    globalEnabled: false,
+    modeCloseLastTab: true,
+    modeLeaveSite: true,
+    modeBrowserClose: true
+  }, mockChrome);
+
+  const sw = createCoordinator({ customChrome: mockChrome });
+  sw.registerListeners();
+  await sw.ensureReady();
+
+  await mockChrome.__test.emitTabUpdated(
+    10,
+    { url: 'https://paused-site.com/a', status: 'complete' },
+    { id: 10, windowId: 1, url: 'https://paused-site.com/a' }
+  );
+  await mockChrome.__test.emitTabRemoved(10, { windowId: 1, isWindowClosing: true });
+  await mockChrome.__test.emitWindowRemoved(1);
+
+  // Simulate restart while still globally paused
+  mockChrome.__test.clearSessionMemory();
+  const swRestart = createCoordinator({ customChrome: mockChrome });
+  await swRestart.ensureReady();
+
+  // Zero automatic cleanups occurred!
+  assert.equal(mockChrome.__test.calls.browsingDataRemove.length, 0);
+  assert.equal(mockChrome.__test.getHistory().length, 1);
+
+  // Explicit manual cleanup via message still works when user clicks "Clean"
+  const manualRes = await swRestart.handleMessage({
+    type: 'SC_CLEAN_RULE',
+    ruleId: rule.id,
+    extraOrigin: 'https://paused-site.com',
+    trigger: TRIGGER_REASONS.MANUAL_RULE
+  });
+  assert.equal(manualRes.ok, true);
+  assert.equal(mockChrome.__test.getHistory().length, 0);
+});
+
+test('Concurrency & deduplication: closing 5 tabs simultaneously executes only 1 cleanup and logs once', async () => {
+  const mockChrome = createMockChrome({
+    history: [
+      { url: 'https://burst.com/1', lastVisitTime: Date.now() - 3000 },
+      { url: 'https://burst.com/2', lastVisitTime: Date.now() - 2000 }
+    ]
+  });
+
+  await addRule({ domain: 'burst.com' }, mockChrome);
+  const sw = createCoordinator({ customChrome: mockChrome });
+  sw.registerListeners();
+  await sw.ensureReady();
+
+  for (let id = 1; id <= 5; id += 1) {
+    await mockChrome.__test.emitTabUpdated(
+      id,
+      { url: `https://burst.com/${id}`, status: 'complete' },
+      { id, windowId: 1, url: `https://burst.com/${id}` }
+    );
+  }
+
+  // Browser closes window containing all 5 tabs at once: tabs.query({}) is already empty when handlers fire concurrently
+  mockChrome.__test.setTabs([]);
+  await Promise.all([
+    sw.handleTabRemoved(1, { windowId: 1, isWindowClosing: true }),
+    sw.handleTabRemoved(2, { windowId: 1, isWindowClosing: true }),
+    sw.handleTabRemoved(3, { windowId: 1, isWindowClosing: true }),
+    sw.handleTabRemoved(4, { windowId: 1, isWindowClosing: true }),
+    sw.handleTabRemoved(5, { windowId: 1, isWindowClosing: true })
+  ]);
+
+  assert.equal(mockChrome.__test.calls.browsingDataRemove.length, 1);
+  const logs = await getLogs(mockChrome);
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].deletedHistoryCount, 2);
+});

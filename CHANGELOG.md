@@ -4,6 +4,11 @@
 
 ## [0.1.0] - 开发中 (2026-11-26)
 
+### Phase 3 - 自动清理状态机、任务持久化与启动补偿机制
+- 实现 `core/coordinator.js` 与 `background/service-worker.js`：完整支持模式 A（关闭最后匹配标签页清理）、模式 B（导航离开站点清理）与模式 C（窗口关闭尽力清理 + 下次启动自动补偿）。
+- 引入 `chrome.storage.session` 新会话识别机制，准确区分同一会话内 Service Worker 空闲唤醒与浏览器崩溃／强退重启，正确兼容会话恢复标签页。
+- 实现单规则并发清理去重合并、手动清理消息路由及全局暂停严格拦截。
+
 ### Phase 2 - History 与 HTTP Cache 精确清理引擎
 - 实现 `core/cleaner.js`：采用 `startTime: 0` 与 `endTime` 分页游标全量检索匹配历史记录并逐条调用 `chrome.history.deleteUrl()`，突破默认 24 小时及 100 条查询限制。
 - 实现精确 Origin 聚合与校验：自动区分 `http:` / `https:`、子域名及自定义端口，仅向 `chrome.browsingData.remove({ origins }, { cache: true })` 传递已验证非空 Origin。

@@ -189,6 +189,7 @@ els.btnRuleAction.addEventListener('click', async () => {
   if (state.exactRule) {
     const res = await updateRule(state.exactRule.id, { enabled: !state.exactRule.enabled });
     if (res.ok) {
+      await chrome.runtime.sendMessage({ type: 'SC_SYNC_TABS' }).catch(() => {});
       showFeedback(state.t('toastRuleUpdated'));
     }
   } else {
@@ -196,6 +197,7 @@ els.btnRuleAction.addEventListener('click', async () => {
       domain: state.currentTabInfo.url || state.currentTabInfo.hostname
     });
     if (res.ok) {
+      await chrome.runtime.sendMessage({ type: 'SC_SYNC_TABS' }).catch(() => {});
       showFeedback(state.t('toastRuleAdded'));
     } else {
       showFeedback(state.t(`err_${res.errorCode}`), true);

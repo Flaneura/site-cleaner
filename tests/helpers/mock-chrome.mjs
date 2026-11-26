@@ -193,6 +193,11 @@ export function createMockChrome(initialState = {}) {
       clearSessionMemory: () => {
         for (const k of Object.keys(sessionData)) delete sessionData[k];
       },
+      resetListeners: () => {
+        for (const arr of Object.values(listeners)) {
+          arr.length = 0;
+        }
+      },
       setFailures: ({ historyDelete = false, browsingDataRemove = false }) => {
         failHistoryDelete = historyDelete;
         failBrowsingDataRemove = browsingDataRemove;
