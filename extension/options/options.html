@@ -2,9 +2,241 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <title>Site Cleaner Settings</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Site Cleaner — Settings</title>
+  <link rel="stylesheet" href="options.css">
 </head>
 <body>
-  <p>Site Cleaner Settings</p>
+  <div class="layout">
+    <header class="topbar">
+      <div class="brand">
+        <img src="../icons/icon48.png" alt="" width="30" height="30" class="brand-logo">
+        <div>
+          <div class="brand-row">
+            <h1 class="brand-name" data-i18n="appTitle">Site Cleaner</h1>
+            <span class="version-pill">v0.1.0</span>
+          </div>
+          <p class="brand-desc" data-i18n="appSubtitle">定向网站历史与缓存清理（保留登录状态）</p>
+        </div>
+      </div>
+
+      <div class="master-bar">
+        <span class="master-label" data-i18n="globalEnabled">自动清理总开关</span>
+        <label class="switch">
+          <input type="checkbox" id="optGlobalEnabled" checked>
+          <span class="slider"></span>
+        </label>
+      </div>
+    </header>
+
+    <div id="statusToast" class="toast-banner" hidden></div>
+
+    <!-- 1. Website Rules Management -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title" data-i18n="navRules">网站规则</h2>
+        <button id="btnCleanAllRules" type="button" class="btn btn-secondary" data-i18n="btnCleanAllConfigured">
+          立即清理全部已配置网站
+        </button>
+      </div>
+
+      <form id="addRuleForm" class="add-rule-bar" autocomplete="off">
+        <input
+          type="text"
+          id="inputNewDomain"
+          class="text-input domain-input"
+          data-i18n-placeholder="inputDomainPlaceholder"
+          placeholder="输入域名或网址，例如 example.com"
+        >
+        <label class="inline-check">
+          <input type="checkbox" id="chkNewSubdomains">
+          <span data-i18n="optIncludeSubdomains">包含子域名</span>
+        </label>
+        <label class="inline-check">
+          <input type="checkbox" id="chkNewHistory" checked>
+          <span data-i18n="tableColHistory">清理 History</span>
+        </label>
+        <label class="inline-check">
+          <input type="checkbox" id="chkNewCache" checked>
+          <span data-i18n="tableColCache">清理 Cache</span>
+        </label>
+        <button type="submit" class="btn btn-primary" data-i18n="btnAddRule">添加规则</button>
+      </form>
+
+      <div class="table-wrap">
+        <table class="data-table" id="rulesTable">
+          <thead>
+            <tr>
+              <th data-i18n="tableColDomain">域名</th>
+              <th data-i18n="tableColEnabled">启用</th>
+              <th data-i18n="tableColSubdomains">包含子域名</th>
+              <th data-i18n="tableColHistory">清理 History</th>
+              <th data-i18n="tableColCache">清理 Cache</th>
+              <th data-i18n="tableColLastCleaned">最近清理时间</th>
+              <th data-i18n="tableColActions">操作</th>
+            </tr>
+          </thead>
+          <tbody id="rulesTbody"></tbody>
+        </table>
+        <div id="emptyRulesState" class="empty-state" data-i18n="emptyRulesText" hidden></div>
+      </div>
+    </section>
+
+    <!-- 2. Auto-Cleanup Modes & Preferences -->
+    <section class="grid-two">
+      <div class="panel">
+        <h2 class="panel-title" data-i18n="modesSectionTitle">自动清理触发模式</h2>
+        <div class="option-list">
+          <label class="option-item">
+            <div>
+              <div class="option-title" data-i18n="modeATitle">模式 A：关闭网站最后一个标签页时清理</div>
+              <div class="option-desc" data-i18n="modeADesc"></div>
+            </div>
+            <span class="switch">
+              <input type="checkbox" id="optModeA" checked>
+              <span class="slider"></span>
+            </span>
+          </label>
+
+          <label class="option-item">
+            <div>
+              <div class="option-title" data-i18n="modeBTitle">模式 B：离开指定网站时清理</div>
+              <div class="option-desc" data-i18n="modeBDesc"></div>
+            </div>
+            <span class="switch">
+              <input type="checkbox" id="optModeB">
+              <span class="slider"></span>
+            </span>
+          </label>
+
+          <label class="option-item">
+            <div>
+              <div class="option-title" data-i18n="modeCTitle">模式 C：浏览器关闭与重新启动时清理</div>
+              <div class="option-desc" data-i18n="modeCDesc"></div>
+            </div>
+            <span class="switch">
+              <input type="checkbox" id="optModeC" checked>
+              <span class="slider"></span>
+            </span>
+          </label>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h2 class="panel-title" data-i18n="prefsSectionTitle">界面与日志偏好</h2>
+        <div class="prefs-list">
+          <div class="field-row">
+            <label for="selLanguage" data-i18n="prefLanguage">界面语言</label>
+            <select id="selLanguage" class="select-input">
+              <option value="auto" data-i18n="langAuto">跟随浏览器</option>
+              <option value="zh" data-i18n="langZh">简体中文</option>
+              <option value="en" data-i18n="langEn">English</option>
+            </select>
+          </div>
+
+          <div class="field-row">
+            <label for="selTheme" data-i18n="prefTheme">外观主题</label>
+            <select id="selTheme" class="select-input">
+              <option value="system" data-i18n="themeSystem">跟随系统</option>
+              <option value="light" data-i18n="themeLight">浅色模式</option>
+              <option value="dark" data-i18n="themeDark">深色模式</option>
+            </select>
+          </div>
+
+          <label class="option-item compact">
+            <span class="option-title" data-i18n="prefLogging">启用脱敏清理日志（最多保留 100 条）</span>
+            <span class="switch">
+              <input type="checkbox" id="optLoggingEnabled" checked>
+              <span class="slider"></span>
+            </span>
+          </label>
+        </div>
+
+        <div class="safety-callout">
+          <div class="safety-title" data-i18n="safetyNoticeTitle">数据安全边界说明</div>
+          <p class="safety-body" data-i18n="safetyNoticeBody"></p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. Sanitized Cleanup Logs -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title" data-i18n="logsSectionTitle">最近清理日志</h2>
+        <button id="btnClearLogs" type="button" class="btn btn-ghost" data-i18n="btnClearLogs">清空日志</button>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table" id="logsTable">
+          <thead>
+            <tr>
+              <th data-i18n="logColTime">执行时间</th>
+              <th data-i18n="logColDomain">规则域名</th>
+              <th data-i18n="logColTrigger">触发原因</th>
+              <th data-i18n="logColHistoryCount">删除历史数</th>
+              <th data-i18n="logColCacheStatus">缓存状态</th>
+              <th data-i18n="logColResult">状态</th>
+            </tr>
+          </thead>
+          <tbody id="logsTbody"></tbody>
+        </table>
+        <div id="emptyLogsState" class="empty-state" data-i18n="emptyLogsText" hidden></div>
+      </div>
+    </section>
+
+    <!-- 4. Import / Export Configuration -->
+    <section class="panel">
+      <h2 class="panel-title" data-i18n="backupSectionTitle">配置导入与导出</h2>
+      <p class="backup-desc" data-i18n="backupDesc"></p>
+      <div class="backup-actions">
+        <button id="btnExportJson" type="button" class="btn btn-primary" data-i18n="btnExportJson">
+          导出配置 JSON
+        </button>
+        <button id="btnImportMerge" type="button" class="btn btn-secondary" data-i18n="btnImportMerge">
+          合并导入 JSON
+        </button>
+        <button id="btnImportReplace" type="button" class="btn btn-ghost" data-i18n="btnImportReplace">
+          覆盖导入 JSON
+        </button>
+        <input type="file" id="fileImportInput" accept=".json,application/json" hidden>
+      </div>
+    </section>
+  </div>
+
+  <!-- Edit Rule Modal -->
+  <div id="editModalBackdrop" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="editModalHeading">
+      <h3 id="editModalHeading" class="modal-title" data-i18n="editModalTitle">编辑网站规则</h3>
+      <form id="editRuleForm" class="modal-form" autocomplete="off">
+        <input type="hidden" id="editRuleId">
+        <label class="modal-field">
+          <span data-i18n="tableColDomain">域名</span>
+          <input type="text" id="editDomainInput" class="text-input" required>
+        </label>
+        <label class="inline-check">
+          <input type="checkbox" id="editEnabledChk">
+          <span data-i18n="tableColEnabled">启用</span>
+        </label>
+        <label class="inline-check">
+          <input type="checkbox" id="editSubdomainsChk">
+          <span data-i18n="optIncludeSubdomains">包含子域名</span>
+        </label>
+        <label class="inline-check">
+          <input type="checkbox" id="editHistoryChk">
+          <span data-i18n="optCleanHistory">清理浏览历史 (History)</span>
+        </label>
+        <label class="inline-check">
+          <input type="checkbox" id="editCacheChk">
+          <span data-i18n="optCleanCache">清理网络缓存 (HTTP Cache)</span>
+        </label>
+        <div class="modal-actions">
+          <button type="button" id="btnCancelEdit" class="btn btn-ghost" data-i18n="btnCancel">取消</button>
+          <button type="submit" class="btn btn-primary" data-i18n="btnSave">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script type="module" src="options.js"></script>
 </body>
 </html>
