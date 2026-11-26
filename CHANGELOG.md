@@ -4,6 +4,11 @@
 
 ## [0.1.0] - 开发中 (2026-11-26)
 
+### Phase 1 - 域名规则管理、存储层与基础 Popup UI
+- 实现 `core/domain.js`：支持标准域名、URL、端口、路径、IDN Punycode 自动转换及严格的 `hostname` / `origin` 边界校验，杜绝字符串包含误匹配与 IPv4 后缀伪子域误判。
+- 实现 `core/storage.js`：基于 `chrome.storage.local` 提供串行写锁保护的规则增删改查、已访问 Origin 记录、脱敏日志（上限 100 条）与配置导入导出能力。
+- 实现 `core/i18n.js`、零外部依赖 PNG 图标生成脚本、Manifest V3 配置及支持浅色/深色模式与双语切换的 Popup 界面（含未配置网站手动清理范围二次确认）。
+
 ### Phase 0 - 项目初始化与 API 可行性验证
 - 初始化独立项目仓库 `SiteCleaner` 与基础目录规范。
 - 新增项目核心文档：`README.md`、`ROADMAP.md`、`CHANGELOG.md`、`AGENTS.md`、`PRIVACY.md`、`.gitignore`。

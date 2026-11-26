@@ -8,9 +8,9 @@
 - [x] 核对 Chrome Manifest V3 最新官方文档（`browsingData`、`history`、`tabs`、`storage`、Service Worker 生命周期）并输出可行性验证报告 `docs/API_FEASIBILITY.md`
 
 ### Phase 1：域名规则管理、数据存储、基础 Popup UI
-- [ ] 实现 URL/域名规范化（Punycode 转换、协议/端口校验）与严格 `hostname` 匹配模块
-- [ ] 实现基于 `chrome.storage.local` 的并发安全存储层（规则 CRUD、全局配置、状态序列化锁）
-- [ ] 构建 Manifest V3 骨架、扩展图标及支持中英文与浅色/深色模式的基础 Popup 页面
+- [x] 实现 URL/域名规范化（Punycode 转换、协议/端口校验）与严格 `hostname` 匹配模块
+- [x] 实现基于 `chrome.storage.local` 的并发安全存储层（规则 CRUD、全局配置、状态序列化锁）
+- [x] 构建 Manifest V3 骨架、扩展图标及支持中英文与浅色/深色模式的基础 Popup 页面
 
 ### Phase 2：History 和 Cache 精确清理引擎
 - [ ] 实现基于 `chrome.history.search()` 分页游标与 `chrome.history.deleteUrl()` 的全量精确历史清理器

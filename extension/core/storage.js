@@ -1,0 +1,621 @@
+import {
+  APP_VERSION,
+  DEFAULT_RULE_OPTIONS,
+  DEFAULT_SETTINGS,
+  LIMITS,
+  SESSION_KEYS,
+  STORAGE_KEYS
+} from './constants.js';
+import {
+  isValidRuleHostname,
+  normalizeDomainInput,
+  validateOriginForRule
+} from './domain.js';
+
+/**
+ * Serializes read-modify-write mutations inside a single JS runtime context
+ * so concurrent tab/window/UI events cannot overwrite each other.
+ */
+let storageLockChain = Promise.resolve();
+
+export function withStorageLock(taskFn) {
+  const next = storageLockChain.then(() => taskFn(), () => taskFn());
+  storageLockChain = next.catch(() => {});
+  return next;
+}
+
+function getLocalArea(customChrome) {
+  const api = customChrome || globalThis.chrome;
+  if (!api?.storage?.local) {
+    throw new Error('chrome.storage.local is unavailable');
+  }
+  return api.storage.local;
+}
+
+function getSessionArea(customChrome) {
+  const api = customChrome || globalThis.chrome;
+  return api?.storage?.session || null;
+}
+
+function generateId(prefix = 'id') {
+  if (globalThis.crypto?.randomUUID) {
+    return `${prefix}_${globalThis.crypto.randomUUID()}`;
+  }
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export function sanitizeSettings(raw) {
+  const base = { ...DEFAULT_SETTINGS };
+  if (!raw || typeof raw !== 'object') {
+    return base;
+  }
+  if (typeof raw.globalEnabled === 'boolean') base.globalEnabled = raw.globalEnabled;
+  if (typeof raw.modeCloseLastTab === 'boolean') base.modeCloseLastTab = raw.modeCloseLastTab;
+  if (typeof raw.modeLeaveSite === 'boolean') base.modeLeaveSite = raw.modeLeaveSite;
+  if (typeof raw.modeBrowserClose === 'boolean') base.modeBrowserClose = raw.modeBrowserClose;
+  if (typeof raw.loggingEnabled === 'boolean') base.loggingEnabled = raw.loggingEnabled;
+  if (['auto', 'zh', 'en'].includes(raw.language)) base.language = raw.language;
+  if (['system', 'light', 'dark'].includes(raw.theme)) base.theme = raw.theme;
+  base.maxLogEntries = LIMITS.MAX_LOG_ENTRIES;
+  return base;
+}
+
+export function sanitizeRuleRecord(raw) {
+  if (!raw || typeof raw !== 'object' || typeof raw.domain !== 'string') {
+    return null;
+  }
+  const normalized = normalizeDomainInput(raw.domain);
+  if (!normalized.valid) {
+    return null;
+  }
+  const now = Date.now();
+  return {
+    id: typeof raw.id === 'string' && raw.id ? raw.id : generateId('rule'),
+    domain: normalized.domain,
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_RULE_OPTIONS.enabled,
+    includeSubdomains: typeof raw.includeSubdomains === 'boolean'
+      ? raw.includeSubdomains
+      : DEFAULT_RULE_OPTIONS.includeSubdomains,
+    cleanHistory: typeof raw.cleanHistory === 'boolean'
+      ? raw.cleanHistory
+      : DEFAULT_RULE_OPTIONS.cleanHistory,
+    cleanCache: typeof raw.cleanCache === 'boolean'
+      ? raw.cleanCache
+      : DEFAULT_RULE_OPTIONS.cleanCache,
+    createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : now,
+    updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : now,
+    lastCleanedAt: typeof raw.lastCleanedAt === 'number' ? raw.lastCleanedAt : null,
+    lastCleanStatus: typeof raw.lastCleanStatus === 'string' ? raw.lastCleanStatus : null
+  };
+}
+
+export async function getSettings(customChrome) {
+  const local = getLocalArea(customChrome);
+  const data = await local.get(STORAGE_KEYS.SETTINGS);
+  return sanitizeSettings(data[STORAGE_KEYS.SETTINGS]);
+}
+
+export async function updateSettings(patch, customChrome) {
+  return withStorageLock(async () => {
+    const local = getLocalArea(customChrome);
+    const data = await local.get(STORAGE_KEYS.SETTINGS);
+    const current = sanitizeSettings(data[STORAGE_KEYS.SETTINGS]);
+    const updated = sanitizeSettings({ ...current, ...patch });
+    await local.set({ [STORAGE_KEYS.SETTINGS]: updated });
+    return updated;
+  });
+}
+
+export async function getRules(customChrome) {
+  const local = getLocalArea(customChrome);
+  const data = await local.get(STORAGE_KEYS.RULES);
+  const rawList = Array.isArray(data[STORAGE_KEYS.RULES]) ? data[STORAGE_KEYS.RULES] : [];
+  const cleaned = [];
+  const seenDomains = new Set();
+  for (const item of rawList) {
+    const valid = sanitizeRuleRecord(item);
+    if (valid && !seenDomains.has(valid.domain)) {
+      seenDomains.add(valid.domain);
+      cleaned.push(valid);
+    }
+  }
+  return cleaned;
+}
+
+export async function addRule(input, customChrome) {
+  const normalized = normalizeDomainInput(input?.domain ?? '');
+  if (!normalized.valid) {
+    return { ok: false, errorCode: normalized.errorCode };
+  }
+
+  return withStorageLock(async () => {
+    const local = getLocalArea(customChrome);
+    const rules = await getRules(customChrome);
+    const existing = rules.find((r) => r.domain === normalized.domain);
+    if (existing) {
+      return { ok: false, errorCode: 'DUPLICATE_DOMAIN', rule: existing };
+    }
+
+    const now = Date.now();
+    const newRule = sanitizeRuleRecord({
+      id: generateId('rule'),
+      domain: normalized.domain,
+      enabled: typeof input?.enabled === 'boolean' ? input.enabled : DEFAULT_RULE_OPTIONS.enabled,
+      includeSubdomains: typeof input?.includeSubdomains === 'boolean'
+        ? input.includeSubdomains
+        : DEFAULT_RULE_OPTIONS.includeSubdomains,
+      cleanHistory: typeof input?.cleanHistory === 'boolean'
+        ? input.cleanHistory
+        : DEFAULT_RULE_OPTIONS.cleanHistory,
+      cleanCache: typeof input?.cleanCache === 'boolean'
+        ? input.cleanCache
+        : DEFAULT_RULE_OPTIONS.cleanCache,
+      createdAt: now,
+      updatedAt: now
+    });
+
+    if (!newRule.cleanHistory && !newRule.cleanCache) {
+      return { ok: false, errorCode: 'NO_CLEAN_TARGET_SELECTED' };
+    }
+
+    rules.push(newRule);
+    const updates = { [STORAGE_KEYS.RULES]: rules };
+
+    // If user typed a full URL with explicit origin, record it right away
+    if (normalized.extractedOrigin && validateOriginForRule(normalized.extractedOrigin, newRule)) {
+      const obsData = await local.get(STORAGE_KEYS.OBSERVED_ORIGINS);
+      const obsMap = (obsData[STORAGE_KEYS.OBSERVED_ORIGINS] && typeof obsData[STORAGE_KEYS.OBSERVED_ORIGINS] === 'object')
+        ? { ...obsData[STORAGE_KEYS.OBSERVED_ORIGINS] }
+        : {};
+      obsMap[newRule.id] = [normalized.extractedOrigin];
+      updates[STORAGE_KEYS.OBSERVED_ORIGINS] = obsMap;
+    }
+
+    await local.set(updates);
+    return { ok: true, rule: newRule };
+  });
+}
+
+export async function updateRule(ruleId, patch, customChrome) {
+  if (typeof ruleId !== 'string' || !ruleId) {
+    return { ok: false, errorCode: 'RULE_NOT_FOUND' };
+  }
+
+  return withStorageLock(async () => {
+    const local = getLocalArea(customChrome);
+    const rules = await getRules(customChrome);
+    const idx = rules.findIndex((r) => r.id === ruleId);
+    if (idx === -1) {
+      return { ok: false, errorCode: 'RULE_NOT_FOUND' };
+    }
+
+    const current = rules[idx];
+    let nextDomain = current.domain;
+    if (patch?.domain !== undefined) {
+      const norm = normalizeDomainInput(patch.domain);
+      if (!norm.valid) {
+        return { ok: false, errorCode: norm.errorCode };
+      }
+      const conflict = rules.find((r) => r.id !== ruleId && r.domain === norm.domain);
+      if (conflict) {
+        return { ok: false, errorCode: 'DUPLICATE_DOMAIN', rule: conflict };
+      }
+      nextDomain = norm.domain;
+    }
+
+    const nextCleanHistory = typeof patch?.cleanHistory === 'boolean' ? patch.cleanHistory : current.cleanHistory;
+    const nextCleanCache = typeof patch?.cleanCache === 'boolean' ? patch.cleanCache : current.cleanCache;
+    if (!nextCleanHistory && !nextCleanCache) {
+      return { ok: false, errorCode: 'NO_CLEAN_TARGET_SELECTED' };
+    }
+
+    const updatedRule = {
+      ...current,
+      domain: nextDomain,
+      enabled: typeof patch?.enabled === 'boolean' ? patch.enabled : current.enabled,
+      includeSubdomains: typeof patch?.includeSubdomains === 'boolean'
+        ? patch.includeSubdomains
+        : current.includeSubdomains,
+      cleanHistory: nextCleanHistory,
+      cleanCache: nextCleanCache,
+      lastCleanedAt: patch?.lastCleanedAt !== undefined ? patch.lastCleanedAt : current.lastCleanedAt,
+      lastCleanStatus: patch?.lastCleanStatus !== undefined ? patch.lastCleanStatus : current.lastCleanStatus,
+      updatedAt: Date.now()
+    };
+
+    rules[idx] = updatedRule;
+    const updates = { [STORAGE_KEYS.RULES]: rules };
+
+    // Re-filter observed origins if domain or includeSubdomains changed
+    if (nextDomain !== current.domain || updatedRule.includeSubdomains !== current.includeSubdomains) {
+      const obsData = await local.get(STORAGE_KEYS.OBSERVED_ORIGINS);
+      const obsMap = (obsData[STORAGE_KEYS.OBSERVED_ORIGINS] && typeof obsData[STORAGE_KEYS.OBSERVED_ORIGINS] === 'object')
+        ? { ...obsData[STORAGE_KEYS.OBSERVED_ORIGINS] }
+        : {};
+      if (Array.isArray(obsMap[ruleId])) {
+        obsMap[ruleId] = obsMap[ruleId].filter((origin) => validateOriginForRule(origin, updatedRule));
+        updates[STORAGE_KEYS.OBSERVED_ORIGINS] = obsMap;
+      }
+    }
+
+    await local.set(updates);
+    return { ok: true, rule: updatedRule };
+  });
+}
+
+export async function deleteRule(ruleId, customChrome) {
+  return withStorageLock(async () => {
+    const local = getLocalArea(customChrome);
+    const data = await local.get([
+      STORAGE_KEYS.RULES,
+      STORAGE_KEYS.OBSERVED_ORIGINS,
+      STORAGE_KEYS.SESSION_DIRTY,
+      STORAGE_KEYS.PENDING_TASKS
+    ]);
+    const rules = Array.isArray(data[STORAGE_KEYS.RULES]) ? data[STORAGE_KEYS.RULES] : [];
+    const filtered = rules.filter((r) => r && r.id !== ruleId);
+    if (filtered.length === rules.length) {
+      return { ok: false, errorCode: 'RULE_NOT_FOUND' };
+    }
+
+    const obsMap = { ...(data[STORAGE_KEYS.OBSERVED_ORIGINS] || {}) };
+    delete obsMap[ruleId];
+
+    const dirtyMap = { ...(data[STORAGE_KEYS.SESSION_DIRTY] || {}) };
+    delete dirtyMap[ruleId];
+
+    const pendingMap = { ...(data[STORAGE_KEYS.PENDING_TASKS] || {}) };
+    for (const [taskId, task] of Object.entries(pendingMap)) {
+      if (task?.ruleId === ruleId) {
+        delete pendingMap[taskId];
+      }
+    }
+
+    await local.set({
+      [STORAGE_KEYS.RULES]: filtered,
+      [STORAGE_KEYS.OBSERVED_ORIGINS]: obsMap,
+      [STORAGE_KEYS.SESSION_DIRTY]: dirtyMap,
+      [STORAGE_KEYS.PENDING_TASKS]: pendingMap
+    });
+    return { ok: true };
+  });
+}
+
+export async function markRuleCleaned(ruleId, status, timestamp = Date.now(), customChrome) {
+  return withStorageLock(async () => {
+    const local = getLocalArea(customChrome);
+    const rules = await getRules(customChrome);
+    const idx = rules.findIndex((r) => r.id === ruleId);
+    if (idx === -1) return null;
+    rules[idx] = {
+      ...rules[idx],
+      lastCleanedAt: timestamp,
+      lastCleanStatus: status
+    };
+    await local.set({ [STORAGE_KEYS.RULES]: rules });
+    return rules[idx];
+  });
+}
+
+export async function getObservedOriginsForRule(rule, customChrome) {
+  if (!rule?.id) return [];
+  const local = getLocalArea(customChrome);
+  const data = await local.get(STORAGE_KEYS.OBSERVED_ORIGINS);
+  const obsMap = data[STORAGE_KEYS.OBSERVED_ORIGINS] || {};
+  const list = Array.isArray(obsMap[rule.id]) ? obsMap[rule.id] : [];
+  return list.filter((origin) => validateOriginForRule(origin, rule));
+}
+
+export async function recordObservedOriginsForRules(matchingRules, originStr, customChrome) {
+  if (!Array.isArray(matchingRules) || matchingRules.length === 0 || !originStr) {
+    return;
+  }
+  await withStorageLock(async () => {
+    const local = getLocalArea(customChrome);
+    const data = await local.get(STORAGE_KEYS.OBSERVED_ORIGINS);
+    const obsMap = (data[STORAGE_KEYS.OBSERVED_ORIGINS] && typeof data[STORAGE_KEYS.OBSERVED_ORIGINS] === 'object')
+      ? { ...data[STORAGE_KEYS.OBSERVED_ORIGINS] }
+      : {};
+    let changed = false;
+
+    for (const rule of matchingRules) {
+      if (!rule?.id || !validateOriginForRule(originStr, rule)) continue;
+      const existing = Array.isArray(obsMap[rule.id]) ? obsMap[rule.id] : [];
+      if (!existing.includes(originStr)) {
+        const updated = [...existing, originStr].slice(-LIMITS.MAX_ORIGINS_PER_RULE);
+        obsMap[rule.id] = updated;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      await local.set({ [STORAGE_KEYS.OBSERVED_ORIGINS]: obsMap });
+    }
+  });
+}
+
+export async function pruneObservedOriginsForRule(ruleId, originsToRemove, originsToKeep = [], customChrome) {
+  if (!ruleId || !Array.isArray(originsToRemove) || originsToRemove.length === 0) {
+    return;
+  }
+  const removeSet = new Set(originsToRemove);
+  const keepSet = new Set(originsToKeep);
+  await withStorageLock(async () => {
+    const local = getLocalArea(customChrome);
+    const data = await local.get(STORAGE_KEYS.OBSERVED_ORIGINS);
+    const obsMap = { ...(data[STORAGE_KEYS.OBSERVED_ORIGINS] || {}) };
+    if (!Array.isArray(obsMap[ruleId])) return;
+    obsMap[ruleId] = obsMap[ruleId].filter((origin) => keepSet.has(origin) || !removeSet.has(origin));
+    if (obsMap[ruleId].length === 0) {
+      delete obsMap[ruleId];
+    }
+    await local.set({ [STORAGE_KEYS.OBSERVED_ORIGINS]: obsMap });
+  });
+}
+
+/**
+ * Sanitize and append cleanup log entry.
+ * Privacy guarantee: strips everything except allowed metadata fields.
+ * Never stores full URL, query string, or page title.
+ */
+export function sanitizeLogEntry(raw) {
+  const normalized = normalizeDomainInput(raw?.domain ?? '');
+  const safeDomain = normalized.valid ? normalized.domain : 'unknown';
+  return {
+    id: typeof raw?.id === 'string' && raw.id ? raw.id : generateId('log'),
+    timestamp: typeof raw?.timestamp === 'number' ? raw.timestamp : Date.now(),
+    domain: safeDomain,
+    trigger: typeof raw?.trigger === 'string' ? raw.trigger : 'unknown',
+    deletedHistoryCount: typeof raw?.deletedHistoryCount === 'number' && raw.deletedHistoryCount >= 0
+      ? Math.floor(raw.deletedHistoryCount)
+      : 0,
+    cacheStatus: typeof raw?.cacheStatus === 'string' ? raw.cacheStatus : 'skipped_disabled',
+    status: typeof raw?.status === 'string' ? raw.status : 'failed',
+    errorMessage: typeof raw?.errorMessage === 'string' && raw.errorMessage
+      ? raw.errorMessage.slice(0, 200)
+      : null
+  };
+}
+
+export async function recordCleanupResult(rawEntry, customChrome) {
+  const safeEntry = sanitizeLogEntry(rawEntry);
+  return withStorageLock(async () => {
+    const local = getLocalArea(customChrome);
+    const data = await local.get([STORAGE_KEYS.SETTINGS, STORAGE_KEYS.LOGS]);
+    const settings = sanitizeSettings(data[STORAGE_KEYS.SETTINGS]);
+    const updates = {
+      [STORAGE_KEYS.LAST_SUMMARY]: safeEntry
+    };
+
+    if (settings.loggingEnabled) {
+      const existingLogs = Array.isArray(data[STORAGE_KEYS.LOGS]) ? data[STORAGE_KEYS.LOGS] : [];
+      const nextLogs = [safeEntry, ...existingLogs].slice(0, LIMITS.MAX_LOG_ENTRIES);
+      updates[STORAGE_KEYS.LOGS] = nextLogs;
+    }
+
+    await local.set(updates);
+    return safeEntry;
+  });
+}
+
+export async function getLogs(customChrome) {
+  const local = getLocalArea(customChrome);
+  const data = await local.get(STORAGE_KEYS.LOGS);
+  return Array.isArray(data[STORAGE_KEYS.LOGS]) ? data[STORAGE_KEYS.LOGS] : [];
+}
+
+export async function clearLogs(customChrome) {
+  return withStorageLock(async () => {
+    const local = getLocalArea(customChrome);
+    await local.set({ [STORAGE_KEYS.LOGS]: [] });
+  });
+}
+
+export async function getLastSummary(customChrome) {
+  const local = getLocalArea(customChrome);
+  const data = await local.get(STORAGE_KEYS.LAST_SUMMARY);
+  return data[STORAGE_KEYS.LAST_SUMMARY] || null;
+}
+
+export async function getTabStateMap(customChrome) {
+  const local = getLocalArea(customChrome);
+  const data = await local.get(STORAGE_KEYS.TAB_STATE);
+  return (data[STORAGE_KEYS.TAB_STATE] && typeof data[STORAGE_KEYS.TAB_STATE] === 'object')
+    ? { ...data[STORAGE_KEYS.TAB_STATE] }
+    : {};
+}
+
+export async function setTabStateMap(nextMap, customChrome) {
+  return withStorageLock(async () => {
+    const local = getLocalArea(customChrome);
+    await local.set({ [STORAGE_KEYS.TAB_STATE]: nextMap || {} });
+  });
+}
+
+export async function mutateTrackingState(mutatorFn, customChrome) {
+  return withStorageLock(async () => {
+    const local = getLocalArea(customChrome);
+    const data = await local.get([
+      STORAGE_KEYS.TAB_STATE,
+      STORAGE_KEYS.SESSION_DIRTY,
+      STORAGE_KEYS.PENDING_TASKS,
+      STORAGE_KEYS.OBSERVED_ORIGINS
+    ]);
+    const state = {
+      tabState: { ...(data[STORAGE_KEYS.TAB_STATE] || {}) },
+      sessionDirty: { ...(data[STORAGE_KEYS.SESSION_DIRTY] || {}) },
+      pendingTasks: { ...(data[STORAGE_KEYS.PENDING_TASKS] || {}) },
+      observedOrigins: { ...(data[STORAGE_KEYS.OBSERVED_ORIGINS] || {}) }
+    };
+    const result = await mutatorFn(state);
+    await local.set({
+      [STORAGE_KEYS.TAB_STATE]: state.tabState,
+      [STORAGE_KEYS.SESSION_DIRTY]: state.sessionDirty,
+      [STORAGE_KEYS.PENDING_TASKS]: state.pendingTasks,
+      [STORAGE_KEYS.OBSERVED_ORIGINS]: state.observedOrigins
+    });
+    return result;
+  });
+}
+
+export async function checkAndMarkBrowserSessionBoot(customChrome) {
+  const session = getSessionArea(customChrome);
+  if (!session) {
+    return { isFreshBrowserBoot: false };
+  }
+  const existing = await session.get(SESSION_KEYS.BOOT_STATE);
+  if (existing?.[SESSION_KEYS.BOOT_STATE]?.initialized) {
+    return { isFreshBrowserBoot: false, bootState: existing[SESSION_KEYS.BOOT_STATE] };
+  }
+  const bootState = {
+    initialized: true,
+    bootId: generateId('boot'),
+    startedAt: Date.now()
+  };
+  await session.set({ [SESSION_KEYS.BOOT_STATE]: bootState });
+  return { isFreshBrowserBoot: true, bootState };
+}
+
+/**
+ * Exports strictly configuration rules and non-sensitive settings.
+ * Never exports history, observed origins, tab URLs, logs, or credentials.
+ */
+export async function exportConfiguration(customChrome) {
+  const [settings, rules] = await Promise.all([
+    getSettings(customChrome),
+    getRules(customChrome)
+  ]);
+
+  return {
+    app: 'Site Cleaner',
+    schemaVersion: 1,
+    version: APP_VERSION,
+    exportedAt: new Date().toISOString(),
+    settings: {
+      globalEnabled: settings.globalEnabled,
+      modeCloseLastTab: settings.modeCloseLastTab,
+      modeLeaveSite: settings.modeLeaveSite,
+      modeBrowserClose: settings.modeBrowserClose,
+      loggingEnabled: settings.loggingEnabled,
+      language: settings.language,
+      theme: settings.theme
+    },
+    rules: rules.map((r) => ({
+      domain: r.domain,
+      enabled: r.enabled,
+      includeSubdomains: r.includeSubdomains,
+      cleanHistory: r.cleanHistory,
+      cleanCache: r.cleanCache
+    }))
+  };
+}
+
+/**
+ * Validates and imports a configuration object.
+ * Supports 'merge' (keep existing, add/update imported) or 'replace' mode.
+ */
+export async function importConfiguration(payload, { mode = 'merge' } = {}, customChrome) {
+  if (!payload || typeof payload !== 'object') {
+    return { ok: false, errorCode: 'INVALID_IMPORT_FORMAT' };
+  }
+  if (!Array.isArray(payload.rules)) {
+    return { ok: false, errorCode: 'INVALID_IMPORT_FORMAT' };
+  }
+  if (payload.rules.length > 5000) {
+    return { ok: false, errorCode: 'IMPORT_TOO_LARGE' };
+  }
+
+  const validatedImportedRules = [];
+  const seenInImport = new Set();
+
+  for (const item of payload.rules) {
+    if (!item || typeof item !== 'object' || typeof item.domain !== 'string') {
+      return { ok: false, errorCode: 'INVALID_RULE_IN_IMPORT' };
+    }
+    const norm = normalizeDomainInput(item.domain);
+    if (!norm.valid || !isValidRuleHostname(norm.domain)) {
+      return { ok: false, errorCode: 'INVALID_RULE_IN_IMPORT', invalidDomain: String(item.domain).slice(0, 80) };
+    }
+    if (seenInImport.has(norm.domain)) {
+      continue;
+    }
+    const cleanHistory = typeof item.cleanHistory === 'boolean' ? item.cleanHistory : true;
+    const cleanCache = typeof item.cleanCache === 'boolean' ? item.cleanCache : true;
+    if (!cleanHistory && !cleanCache) {
+      return { ok: false, errorCode: 'NO_CLEAN_TARGET_SELECTED', invalidDomain: norm.domain };
+    }
+    seenInImport.add(norm.domain);
+    validatedImportedRules.push({
+      domain: norm.domain,
+      enabled: typeof item.enabled === 'boolean' ? item.enabled : true,
+      includeSubdomains: typeof item.includeSubdomains === 'boolean' ? item.includeSubdomains : false,
+      cleanHistory,
+      cleanCache
+    });
+  }
+
+  return withStorageLock(async () => {
+    const local = getLocalArea(customChrome);
+    const existingRules = await getRules(customChrome);
+    const currentSettings = await getSettings(customChrome);
+    const now = Date.now();
+
+    let nextRules = [];
+    let addedCount = 0;
+    let updatedCount = 0;
+
+    if (mode === 'replace') {
+      nextRules = validatedImportedRules.map((r) => sanitizeRuleRecord({
+        ...r,
+        id: generateId('rule'),
+        createdAt: now,
+        updatedAt: now
+      }));
+      addedCount = nextRules.length;
+    } else {
+      const byDomain = new Map(existingRules.map((r) => [r.domain, r]));
+      for (const imp of validatedImportedRules) {
+        const prev = byDomain.get(imp.domain);
+        if (prev) {
+          byDomain.set(imp.domain, {
+            ...prev,
+            enabled: imp.enabled,
+            includeSubdomains: imp.includeSubdomains,
+            cleanHistory: imp.cleanHistory,
+            cleanCache: imp.cleanCache,
+            updatedAt: now
+          });
+          updatedCount += 1;
+        } else {
+          byDomain.set(imp.domain, sanitizeRuleRecord({
+            ...imp,
+            id: generateId('rule'),
+            createdAt: now,
+            updatedAt: now
+          }));
+          addedCount += 1;
+        }
+      }
+      nextRules = Array.from(byDomain.values());
+    }
+
+    const updates = {
+      [STORAGE_KEYS.RULES]: nextRules
+    };
+
+    if (payload.settings && typeof payload.settings === 'object') {
+      updates[STORAGE_KEYS.SETTINGS] = sanitizeSettings({
+        ...currentSettings,
+        ...payload.settings
+      });
+    }
+
+    await local.set(updates);
+    return {
+      ok: true,
+      addedCount,
+      updatedCount,
+      totalRules: nextRules.length
+    };
+  });
+}

@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Site Cleaner</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="popup-shell">
+    <header class="header">
+      <div class="brand">
+        <img src="../icons/icon32.png" alt="" class="brand-icon" width="22" height="22">
+        <div>
+          <h1 class="brand-title" data-i18n="appTitle">Site Cleaner</h1>
+          <p id="globalStatusHint" class="brand-subtitle" data-i18n="globalActiveHint">自动清理运行中</p>
+        </div>
+      </div>
+      <label class="switch" title="Global Switch">
+        <input type="checkbox" id="globalToggle" checked>
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <section class="card site-card">
+      <div class="card-label" data-i18n="currentSiteLabel">当前网站</div>
+      <div id="currentDomain" class="domain-text">—</div>
+      <div id="ruleBadge" class="status-badge badge-neutral" data-i18n="ruleStatusNotConfigured">未配置清理规则</div>
+
+      <div class="action-group">
+        <button id="btnRuleAction" type="button" class="btn btn-secondary" data-i18n="btnAddCurrentSite">
+          添加当前网站
+        </button>
+        <button id="btnCleanCurrent" type="button" class="btn btn-primary" data-i18n="btnCleanCurrentNow">
+          立即清理当前网站
+        </button>
+      </div>
+
+      <div id="confirmBox" class="confirm-box" hidden>
+        <div class="confirm-title" data-i18n="confirmUnconfiguredTitle">确认一次性清理范围</div>
+        <p class="confirm-desc" data-i18n="confirmUnconfiguredDesc"></p>
+        <label class="check-row">
+          <input type="checkbox" id="chkOneTimeHistory" checked>
+          <span data-i18n="optCleanHistory">清理浏览历史 (History)</span>
+        </label>
+        <label class="check-row">
+          <input type="checkbox" id="chkOneTimeCache" checked>
+          <span data-i18n="optCleanCache">清理网络缓存 (HTTP Cache)</span>
+        </label>
+        <label class="check-row">
+          <input type="checkbox" id="chkOneTimeSubdomains">
+          <span data-i18n="optIncludeSubdomains">包含子域名</span>
+        </label>
+        <div class="confirm-actions">
+          <button id="btnCancelOneTime" type="button" class="btn btn-ghost" data-i18n="btnCancel">取消</button>
+          <button id="btnConfirmOneTime" type="button" class="btn btn-primary" data-i18n="btnConfirmClean">确认清理</button>
+        </div>
+      </div>
+    </section>
+
+    <div id="feedbackBanner" class="feedback-banner" hidden></div>
+
+    <section class="stats-grid">
+      <div class="stat-item">
+        <span class="stat-label" data-i18n="managedSitesCount">已管理网站</span>
+        <strong id="managedCount" class="stat-value">0</strong>
+      </div>
+      <div class="stat-item">
+        <span class="stat-label" data-i18n="lastCleanLabel">最近清理</span>
+        <span id="lastCleanSummary" class="stat-summary" data-i18n="lastCleanNone">暂无清理记录</span>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <button id="btnOpenSettings" type="button" class="btn-link" data-i18n="btnOpenSettings">
+        管理设置
+      </button>
+    </footer>
+  </main>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>
