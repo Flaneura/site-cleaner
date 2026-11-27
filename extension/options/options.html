@@ -14,7 +14,7 @@
         <div>
           <div class="brand-row">
             <h1 class="brand-name" data-i18n="appTitle">Site Cleaner</h1>
-            <span class="version-pill">v0.1.0</span>
+            <span id="appVersionPill" class="version-pill">v0.1.1</span>
           </div>
           <p class="brand-desc" data-i18n="appSubtitle">定向网站历史与缓存清理（保留登录状态）</p>
         </div>
@@ -23,13 +23,13 @@
       <div class="master-bar">
         <span class="master-label" data-i18n="globalEnabled">自动清理总开关</span>
         <label class="switch">
-          <input type="checkbox" id="optGlobalEnabled" checked>
+          <input type="checkbox" id="optGlobalEnabled" data-i18n-aria-label="globalEnabled" checked>
           <span class="slider"></span>
         </label>
       </div>
     </header>
 
-    <div id="statusToast" class="toast-banner" hidden></div>
+    <div id="statusToast" class="toast-banner" role="status" aria-live="polite" hidden></div>
 
     <!-- 1. Website Rules Management -->
     <section class="panel">
@@ -93,7 +93,7 @@
               <div class="option-desc" data-i18n="modeADesc"></div>
             </div>
             <span class="switch">
-              <input type="checkbox" id="optModeA" checked>
+              <input type="checkbox" id="optModeA" data-i18n-aria-label="modeATitle" checked>
               <span class="slider"></span>
             </span>
           </label>
@@ -104,7 +104,7 @@
               <div class="option-desc" data-i18n="modeBDesc"></div>
             </div>
             <span class="switch">
-              <input type="checkbox" id="optModeB">
+              <input type="checkbox" id="optModeB" data-i18n-aria-label="modeBTitle">
               <span class="slider"></span>
             </span>
           </label>
@@ -115,7 +115,7 @@
               <div class="option-desc" data-i18n="modeCDesc"></div>
             </div>
             <span class="switch">
-              <input type="checkbox" id="optModeC" checked>
+              <input type="checkbox" id="optModeC" data-i18n-aria-label="modeCTitle" checked>
               <span class="slider"></span>
             </span>
           </label>
@@ -146,7 +146,7 @@
           <label class="option-item compact">
             <span class="option-title" data-i18n="prefLogging">启用脱敏清理日志（最多保留 100 条）</span>
             <span class="switch">
-              <input type="checkbox" id="optLoggingEnabled" checked>
+              <input type="checkbox" id="optLoggingEnabled" data-i18n-aria-label="prefLogging" checked>
               <span class="slider"></span>
             </span>
           </label>

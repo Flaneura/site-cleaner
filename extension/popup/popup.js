@@ -4,6 +4,7 @@ import {
   applyTheme,
   applyTranslationsToDom,
   createTranslator,
+  formatSingleCleanupOutcome,
   formatTimestamp,
   resolveLanguage
 } from '../core/i18n.js';
@@ -27,6 +28,8 @@ const state = {
   lang: 'zh'
 };
 
+let feedbackTimer = null;
+
 const els = {
   globalToggle: document.getElementById('globalToggle'),
   globalStatusHint: document.getElementById('globalStatusHint'),
@@ -35,6 +38,8 @@ const els = {
   btnRuleAction: document.getElementById('btnRuleAction'),
   btnCleanCurrent: document.getElementById('btnCleanCurrent'),
   confirmBox: document.getElementById('confirmBox'),
+  confirmTitle: document.getElementById('confirmTitle'),
+  confirmDesc: document.getElementById('confirmDesc'),
   chkOneTimeHistory: document.getElementById('chkOneTimeHistory'),
   chkOneTimeCache: document.getElementById('chkOneTimeCache'),
   chkOneTimeSubdomains: document.getElementById('chkOneTimeSubdomains'),
@@ -47,9 +52,13 @@ const els = {
 };
 
 function showFeedback(message, isError = false) {
+  clearTimeout(feedbackTimer);
   els.feedbackBanner.textContent = message;
   els.feedbackBanner.classList.toggle('is-error', isError);
   els.feedbackBanner.hidden = false;
+  feedbackTimer = setTimeout(() => {
+    els.feedbackBanner.hidden = true;
+  }, isError ? 7000 : 4000);
 }
 
 async function queryActiveTabInfo() {
@@ -79,12 +88,13 @@ async function refreshState() {
   state.t = createTranslator(settings.language);
 
   applyTheme(settings.theme);
-  applyTranslationsToDom(document, state.t);
+  applyTranslationsToDom(document, state.t, state.lang);
 
   if (currentTabInfo) {
     state.exactRule = rules.find((r) => r.domain === currentTabInfo.hostname) || null;
-    const allMatches = findMatchingRulesForHostname(currentTabInfo.hostname, rules, { onlyEnabled: false });
-    state.coveringRule = allMatches.find((r) => r.enabled) || state.exactRule || allMatches[0] || null;
+    const parentMatches = findMatchingRulesForHostname(currentTabInfo.hostname, rules, { onlyEnabled: false })
+      .filter((r) => r.domain !== currentTabInfo.hostname);
+    state.coveringRule = parentMatches.find((r) => r.enabled) || parentMatches[0] || null;
   } else {
     state.exactRule = null;
     state.coveringRule = null;
@@ -142,6 +152,10 @@ function render() {
     els.ruleBadge.textContent = `${t('ruleStatusConfiguredSubdomain')} (${coveringRule.domain})`;
     els.ruleBadge.className = 'status-badge badge-active';
     els.btnRuleAction.textContent = t('btnAddCurrentSite');
+  } else if (coveringRule && !coveringRule.enabled) {
+    els.ruleBadge.textContent = `${t('ruleStatusParentDisabled')} (${coveringRule.domain})`;
+    els.ruleBadge.className = 'status-badge badge-paused';
+    els.btnRuleAction.textContent = t('btnAddCurrentSite');
   } else {
     els.ruleBadge.textContent = t('ruleStatusNotConfigured');
     els.ruleBadge.className = 'status-badge badge-neutral';
@@ -154,20 +168,9 @@ async function runManualCleanup(payload) {
   els.btnConfirmOneTime.disabled = true;
   try {
     const response = await chrome.runtime.sendMessage(payload);
-    if (!response?.ok) {
-      const msg = response?.errorCode
-        ? state.t(`err_${response.errorCode}`)
-        : (response?.error || 'Unknown error');
-      showFeedback(state.t('toastCleanFailed', { detail: msg }), true);
-    } else {
-      const res = response.result;
-      if (res.status === 'success' || res.status === 'skipped') {
-        showFeedback(state.t('toastCleanSuccess', { count: res.deletedHistoryCount ?? 0 }), false);
-      } else if (res.status === 'partial') {
-        showFeedback(state.t('toastCleanPartial', { detail: res.errorMessage || res.cacheStatus }), true);
-      } else {
-        showFeedback(state.t('toastCleanFailed', { detail: res.errorMessage || 'Error' }), true);
-      }
+    const outcome = formatSingleCleanupOutcome(response, state.t);
+    showFeedback(outcome.message, outcome.isError);
+    if (response?.ok) {
       els.confirmBox.hidden = true;
     }
   } catch (err) {
@@ -193,12 +196,22 @@ els.btnRuleAction.addEventListener('click', async () => {
       showFeedback(state.t('toastRuleUpdated'));
     }
   } else {
+    const enabledParent = state.coveringRule?.enabled ? state.coveringRule : null;
     const res = await addRule({
       domain: state.currentTabInfo.url || state.currentTabInfo.hostname
     });
     if (res.ok) {
       await chrome.runtime.sendMessage({ type: 'SC_SYNC_TABS' }).catch(() => {});
-      showFeedback(state.t('toastRuleAdded'));
+      if (enabledParent) {
+        showFeedback(state.t('toastRuleAddedSubdomainCovered', {
+          domain: res.rule.domain,
+          parent: enabledParent.domain
+        }));
+      } else if (res.hadExplicitPort) {
+        showFeedback(state.t('toastRuleAddedWithPortHint', { domain: res.rule.domain }));
+      } else {
+        showFeedback(state.t('toastRuleAdded'));
+      }
     } else {
       showFeedback(state.t(`err_${res.errorCode}`), true);
     }
@@ -223,7 +236,18 @@ els.btnCleanCurrent.addEventListener('click', async () => {
     return;
   }
 
-  // Unconfigured or disabled site: ask user to confirm cleanup scope first
+  // Disabled rule vs completely unconfigured site: show accurate title/description & prefill saved options
+  const disabledRule = state.exactRule || state.coveringRule;
+  if (disabledRule) {
+    els.confirmTitle.textContent = state.t('confirmDisabledRuleTitle');
+    els.confirmDesc.textContent = state.t('confirmDisabledRuleDesc');
+    els.chkOneTimeHistory.checked = disabledRule.cleanHistory;
+    els.chkOneTimeCache.checked = disabledRule.cleanCache;
+    els.chkOneTimeSubdomains.checked = disabledRule.includeSubdomains;
+  } else {
+    els.confirmTitle.textContent = state.t('confirmUnconfiguredTitle');
+    els.confirmDesc.textContent = state.t('confirmUnconfiguredDesc');
+  }
   els.confirmBox.hidden = false;
 });
 

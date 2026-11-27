@@ -105,7 +105,7 @@ export async function scanMatchingHistoryForRule(
 
     if (newUnseenInBatch === 0) {
       // Every item in this full page had the exact same timestamp and was already inspected
-      const nextEnd = minVisitTime - 1;
+      const nextEnd = minVisitTime - 0.001;
       if (nextEnd < 0) break;
       cursorEndTime = nextEnd;
     } else {
@@ -336,6 +336,7 @@ export async function executeRuleCleanup(
   {
     trigger,
     extraOrigins = [],
+    getLateArrivalState = null,
     persistRuleMetadata = true,
     customChrome,
     batchSize = LIMITS.HISTORY_SEARCH_BATCH_SIZE,
@@ -371,12 +372,20 @@ export async function executeRuleCleanup(
   let scanResult = { matchedUrls: [], discoveredOrigins: [] };
   let historyScanError = null;
 
-  // Scan history upfront when either History cleanup or Cache origin discovery needs it
+  // When History cleanup is disabled (Cache-only rule), cap origin-discovery history scan
+  // to avoid scanning hundreds of thousands of retained history entries on every tab close.
+  const scanBatchSize = rule.cleanHistory
+    ? batchSize
+    : Math.min(batchSize, LIMITS.ORIGIN_DISCOVERY_BATCH_SIZE);
+  const scanMaxPages = rule.cleanHistory
+    ? maxPages
+    : Math.min(maxPages, LIMITS.ORIGIN_DISCOVERY_MAX_PAGES);
+
   try {
     scanResult = await scanMatchingHistoryForRule(rule, {
       customChrome: api,
-      batchSize,
-      maxPages
+      batchSize: scanBatchSize,
+      maxPages: scanMaxPages
     });
   } catch (err) {
     historyScanError = err?.message || String(err);
@@ -422,7 +431,54 @@ export async function executeRuleCleanup(
   }
 
   // Step 2: HTTP Cache cleanup
-  const cacheRes = await cleanHttpCacheForRule(rule, candidateOrigins, { customChrome: api });
+  let cacheRes = await cleanHttpCacheForRule(rule, candidateOrigins, { customChrome: api });
+
+  // Step 2b: If a concurrent trigger arrived mid-flight while Steps 1-2 were executing,
+  // sweep any newly committed history entries or late origins within this same run & single log entry.
+  if (typeof getLateArrivalState === 'function') {
+    const lateState = getLateArrivalState();
+    if (lateState?.hadLateTrigger) {
+      const lateOrigins = Array.isArray(lateState.allExtraOrigins) ? lateState.allExtraOrigins : [];
+      if (rule.cleanHistory && historyOk) {
+        const lateHistRes = await cleanHistoryForRule(rule, {
+          customChrome: api,
+          batchSize: Math.min(batchSize, LIMITS.ORIGIN_DISCOVERY_BATCH_SIZE),
+          maxPages: 2
+        });
+        deletedHistoryCount += lateHistRes.deletedCount;
+        if (!lateHistRes.ok) {
+          historyOk = false;
+          historyError = historyError || lateHistRes.errorMessage;
+        }
+        for (const origin of lateHistRes.discoveredOrigins) {
+          if (!lateOrigins.includes(origin)) lateOrigins.push(origin);
+        }
+      }
+
+      if (rule.cleanCache) {
+        const alreadyCleaned = new Set(cacheRes.cleanedOrigins);
+        const uncleanedLateOrigins = lateOrigins.filter((o) => !alreadyCleaned.has(o));
+        if (uncleanedLateOrigins.length > 0) {
+          const lateCacheRes = await cleanHttpCacheForRule(rule, uncleanedLateOrigins, { customChrome: api });
+          if (lateCacheRes.ok && lateCacheRes.cleanedOrigins.length > 0) {
+            cacheRes = {
+              ok: cacheRes.ok,
+              cacheStatus: CACHE_STATUS.CLEANED,
+              cleanedOrigins: [...cacheRes.cleanedOrigins, ...lateCacheRes.cleanedOrigins],
+              errorMessage: cacheRes.errorMessage
+            };
+          } else if (!lateCacheRes.ok) {
+            cacheRes = {
+              ok: false,
+              cacheStatus: CACHE_STATUS.FAILED,
+              cleanedOrigins: cacheRes.cleanedOrigins,
+              errorMessage: cacheRes.errorMessage || lateCacheRes.errorMessage
+            };
+          }
+        }
+      }
+    }
+  }
 
   if (cacheRes.ok && cacheRes.cleanedOrigins.length > 0 && rule.id && persistRuleMetadata) {
     // Keep origins that are still open in active tabs; prune closed cleaned origins

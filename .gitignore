@@ -11,6 +11,10 @@ tmp/
 test-results/
 .chrome-profile*/
 
+# Build & packaged release artifacts
+dist/
+SiteCleaner-v*.zip
+
 # Chrome private keys & packed crx (never commit private keys)
 *.pem
 *.crx

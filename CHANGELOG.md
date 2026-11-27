@@ -2,6 +2,22 @@
 
 本项目的所有版本变更均记录于此文件。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本（SemVer）。
 
+## [0.1.1] - 2026-11-27
+
+### Security & Privacy
+- **标签页追踪最小化（`core/coordinator.js`）**：从 `sc_tab_state` 中移除完整 `url` 字段，且仅对匹配已配置规则的站点记录 `hostname` 与 `origin`，杜绝非规则网站或 URL 查询参数落盘。
+- **跨上下文存储互斥（`core/storage.js`、`background/service-worker.js`）**：升级 `withStorageLock` 优先使用浏览器原生 Web Locks API（`navigator.locks.request`），消除 Popup、Options 与后台 Service Worker 并发修改规则或状态时的覆盖竞态；`checkAndMarkBrowserSessionBoot` 与 `onInstalled` 全部纳入锁保护。
+
+### Fixed
+- **启动补偿与失败重试状态机（`core/coordinator.js`）**：在全新会话启动的同一存储事务内原子写入待补偿 `pendingTasks`，消除中途退出的任务丢失窗口；为失败任务增加最大重试次数上限（3 次），防止 API 异常导致无限唤醒重试；串行化 `runtime.onStartup` 重入调用。
+- **加载态标签页追踪与并发增量清理（`core/coordinator.js`、`core/cleaner.js`）**：补齐 `handleTabUpdated` 对 `tab.pendingUrl` 的读取并保护空 `loading` 事件；支持并发清理期间新产生同域访问记录的尾盘补扫；对仅开启缓存清理（`cleanHistory: false`）的规则限制历史扫描页数以提升大历史库性能。
+- **设置页与弹窗状态反馈（`options/options.js`、`popup/popup.js`、`core/i18n.js`）**：修复设置页单条及批量手动清理在 `partial` / `failed` 时误报成功提示的问题；过滤并防抖 `options.js` 的 `storage.onChanged` 监听并保持键盘焦点；优化 Popup 对已停用规则及父域子域规则的状态提示与配置预填；导入失败时展示具体无效域名。
+
+### Added & Changed
+- **IPv6 与本地端口支持（`core/domain.js`、`core/storage.js`）**：支持标准 IPv6 字面量（如 `[::1]`、`::1`）规范化与匹配（严禁伪子域匹配），并在输入不带协议的 `host:port` 时自动记录初始 HTTP/HTTPS Origin 及提示端口生效范围。
+- **无障碍（a11y）与多语言细节**：动态同步 `<html lang>` 属性，新增开关与按钮 `:focus-visible` 键盘焦点环、编辑弹窗 `Esc` 关闭与焦点归还、表格复选框 `aria-label` 及提示条自动收起。
+- **工程化与测试（`scripts/package-extension.mjs`、`tests/`）**：改用纯 Node.js 跨平台 ZIP 构建器将发布包输出至 `dist/`（不再将二进制 zip 纳入 Git 跟踪），增加三端版本号一致性校验，E2E 脚本默认不污染跟踪报告文件，并新增多语言词条对齐与 UI 状态映射单元测试。
+
 ## [0.1.0] - 2026-11-26
 
 ### Phase 6 - 发布 v0.1.0 与可安装扩展包构建

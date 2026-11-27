@@ -1,6 +1,5 @@
-import { DEFAULT_SETTINGS, STORAGE_KEYS } from '../core/constants.js';
 import { createCoordinator } from '../core/coordinator.js';
-import { sanitizeSettings } from '../core/storage.js';
+import { updateSettings } from '../core/storage.js';
 
 const coordinator = createCoordinator();
 
@@ -8,13 +7,13 @@ const coordinator = createCoordinator();
 coordinator.registerListeners();
 
 chrome.runtime.onInstalled.addListener(async () => {
-  const existing = await chrome.storage.local.get(STORAGE_KEYS.SETTINGS);
-  if (!existing[STORAGE_KEYS.SETTINGS]) {
-    await chrome.storage.local.set({
-      [STORAGE_KEYS.SETTINGS]: sanitizeSettings(DEFAULT_SETTINGS)
-    });
+  try {
+    // Atomically ensure default settings exist while preserving any prior user settings on extension update
+    await updateSettings({});
+    await coordinator.ensureReady();
+  } catch (err) {
+    console.error('[SiteCleaner] onInstalled error:', err);
   }
-  await coordinator.ensureReady();
 });
 
 // Trigger initial boot reconciliation whenever the Service Worker spins up

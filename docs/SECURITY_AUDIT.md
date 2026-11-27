@@ -1,7 +1,7 @@
 # 安全及权限审计报告 (SECURITY_AUDIT.md)
 
-审计日期：2026-11-26  
-审计版本：Site Cleaner v0.1.0  
+审计日期：2026-11-27  
+审计版本：Site Cleaner v0.1.1  
 审计范围：`extension/` 目录下全部 Manifest、JavaScript、HTML、CSS 及静态资源文件
 
 ---
@@ -45,8 +45,8 @@
 ## 3. 域名与 Origin 匹配安全性审计
 
 1. **杜绝字符串模糊匹配**：
-   - `extension/core/domain.js` 使用标准 `new URL()` 解析器提取 `protocol`、`hostname` 与 `origin`，自动完成大写转小写及国际化域名（IDN）Punycode 转换。
-   - 精确模式仅允许 `host === ruleDomain`；子域名模式仅允许 `host === ruleDomain || host.endsWith('.' + ruleDomain)`，并对 IPv4 地址显式禁用后缀子域匹配。
+   - `extension/core/domain.js` 使用标准 `new URL()` 解析器提取 `protocol`、`hostname` 与 `origin`，自动完成大写转小写、国际化域名（IDN）Punycode 转换及标准 IPv6 字面量（如 `[::1]`）规范化。
+   - 精确模式仅允许 `host === ruleDomain`；子域名模式仅允许 `host === ruleDomain || host.endsWith('.' + ruleDomain)`，并对 IPv4 与 IPv6 地址显式禁用后缀子域匹配。
    - 相似域名（如 `badexample.com`、`example.com.evil.org`）及搜索链接参数（如 `https://google.com/search?q=example.com`）均不会误匹配。
 2. **Origin 严格归一化校验**：
    - `validateOriginForRule()` 强制要求 `http:` 或 `https:` 协议、无用户名密码、`parsed.origin === originStr`（无路径、无尾部斜杠）且主机名匹配目标规则。
@@ -60,6 +60,7 @@
    - 无第三方 npm 运行时依赖，杜绝供应链投毒风险。
 2. **严格 CSP 与防 XSS 设计**：
    - HTML 页面无任何内联 `<script>` 块或 `on*=` 事件属性；动态表格渲染统一使用 `document.createElement` 与 `textContent`，防止恶意输入触发 DOM XSS。
-3. **日志与导出数据脱敏**：
+3. **会话状态、日志与导出数据脱敏**：
+   - `sc_tab_state` 仅对匹配已配置规则的标签页记录 `hostname` 与 `scheme://host[:port]` 级 `origin`，不记录任何未配置网站且绝不落盘完整 URL、路径或查询参数；跨上下文读写通过原生 Web Locks API（`navigator.locks`）互斥保护。
    - `sanitizeLogEntry()` 白名单过滤字段，仅保留时间戳、规范化域名、触发类型、删除历史条数、缓存 API 状态、结果状态与截断错误信息，不记录完整 URL、查询字符串或网页标题。
    - `exportConfiguration()` 仅导出 `settings` 与 `rules` 配置项，不含任何访问记录或已观测 Origin。

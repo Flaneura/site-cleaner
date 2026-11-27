@@ -25,9 +25,27 @@ export function isIPv4Address(host) {
 }
 
 /**
+ * Checks whether a string is a canonical bracketed IPv6 literal (e.g. "[::1]", "[2001:db8::1]").
+ * Uses WHATWG URL parser to enforce strict RFC 5952 canonicalization.
+ * @param {string} host
+ * @returns {boolean}
+ */
+export function isIPv6Address(host) {
+  if (typeof host !== 'string' || !host.startsWith('[') || !host.endsWith(']')) {
+    return false;
+  }
+  try {
+    const parsed = new URL(`http://${host}`);
+    return parsed.hostname.toLowerCase() === host.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Validates a normalized ASCII hostname (Punycode already applied by URL parser).
- * Supports standard DNS domains (e.g. example.com, sub.example.test), localhost, and IPv4.
- * Rejects wildcards, IPv6 brackets, ports, paths, spaces, or single-label arbitrary words.
+ * Supports standard DNS domains (e.g. example.com, sub.example.test), localhost, IPv4, and canonical IPv6 literals.
+ * Rejects wildcards, ports, paths, spaces, or single-label arbitrary words.
  * @param {string} hostname
  * @returns {boolean}
  */
@@ -38,10 +56,10 @@ export function isValidRuleHostname(hostname) {
   if (hostname === 'localhost') {
     return true;
   }
-  if (isIPv4Address(hostname)) {
+  if (isIPv4Address(hostname) || isIPv6Address(hostname)) {
     return true;
   }
-  // Reject IPv6 literals or illegal characters
+  // Reject malformed IPv6 or illegal characters
   if (hostname.includes(':') || hostname.includes('[') || hostname.includes(']') || hostname.includes('*')) {
     return false;
   }
@@ -76,11 +94,11 @@ export function isValidRuleHostname(hostname) {
 }
 
 /**
- * Converts user input (domain or full HTTP/HTTPS URL) into a canonical ASCII lowercase hostname.
+ * Inspects user input and extracts canonical hostname, optional explicit origin, and explicit port metadata.
  * @param {string} rawInput
- * @returns {{ valid: true, domain: string, extractedOrigin?: string } | { valid: false, errorCode: string }}
+ * @returns {{ valid: true, domain: string, extractedOrigin?: string, explicitPort?: string, hasExplicitScheme: boolean } | { valid: false, errorCode: string }}
  */
-export function normalizeDomainInput(rawInput) {
+export function inspectDomainInput(rawInput) {
   if (typeof rawInput !== 'string') {
     return { valid: false, errorCode: 'EMPTY_INPUT' };
   }
@@ -103,7 +121,15 @@ export function normalizeDomainInput(rawInput) {
   }
 
   const hasExplicitScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
-  const candidateUrl = hasExplicitScheme ? trimmed : `https://${trimmed}`;
+  // Support bare IPv6 literals without brackets (e.g. "::1" or "2001:db8::1")
+  const looksLikeBareIPv6 = !hasExplicitScheme
+    && !trimmed.startsWith('[')
+    && (trimmed.match(/:/g)?.length ?? 0) >= 2
+    && /^[0-9a-f:.]+$/i.test(trimmed);
+
+  const candidateUrl = hasExplicitScheme
+    ? trimmed
+    : (looksLikeBareIPv6 ? `https://[${trimmed}]` : `https://${trimmed}`);
 
   let parsed;
   try {
@@ -131,10 +157,32 @@ export function normalizeDomainInput(rawInput) {
     return { valid: false, errorCode: 'INVALID_DOMAIN' };
   }
 
+  // Check whether rawInput explicitly included a port (even when default 80/443 was normalized away by URL)
+  const portMatch = trimmed.match(/^(?:[a-z][a-z0-9+.-]*:\/\/)?(?:\[[^\]]+\]|[^/:?#]+):(\d{1,5})(?:[/?#]|$)/i);
+
   return {
     valid: true,
     domain: hostname,
-    extractedOrigin: hasExplicitScheme ? parsed.origin : undefined
+    extractedOrigin: hasExplicitScheme ? parsed.origin : undefined,
+    explicitPort: parsed.port || (portMatch ? portMatch[1] : undefined),
+    hasExplicitScheme
+  };
+}
+
+/**
+ * Converts user input (domain or full HTTP/HTTPS URL) into a canonical ASCII lowercase hostname.
+ * @param {string} rawInput
+ * @returns {{ valid: true, domain: string, extractedOrigin?: string } | { valid: false, errorCode: string }}
+ */
+export function normalizeDomainInput(rawInput) {
+  const inspected = inspectDomainInput(rawInput);
+  if (!inspected.valid) {
+    return inspected;
+  }
+  return {
+    valid: true,
+    domain: inspected.domain,
+    extractedOrigin: inspected.extractedOrigin
   };
 }
 
@@ -195,7 +243,10 @@ export function isHostnameMatchingRule(targetHostname, rule) {
   }
 
   // Reject malformed target hostnames containing URL delimiters or wildcards
-  if (host.includes('/') || host.includes(':') || host.includes('?') || host.includes('#') || host.includes('*') || /\s/.test(host)) {
+  if (host.includes('/') || host.includes('?') || host.includes('#') || host.includes('*') || /\s/.test(host)) {
+    return false;
+  }
+  if (!isIPv6Address(host) && (host.includes(':') || host.includes('[') || host.includes(']'))) {
     return false;
   }
 
@@ -204,8 +255,8 @@ export function isHostnameMatchingRule(targetHostname, rule) {
   }
 
   if (Boolean(rule.includeSubdomains)) {
-    // IPv4 addresses cannot have subdomains (e.g. 1.127.0.0.1 is NOT a subdomain of 127.0.0.1)
-    if (isIPv4Address(ruleDomain) || isIPv4Address(host)) {
+    // IPv4 and IPv6 addresses cannot have subdomains (e.g. 1.127.0.0.1 is NOT a subdomain of 127.0.0.1)
+    if (isIPv4Address(ruleDomain) || isIPv4Address(host) || isIPv6Address(ruleDomain) || isIPv6Address(host)) {
       return false;
     }
     return host.endsWith(`.${ruleDomain}`);

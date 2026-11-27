@@ -168,3 +168,32 @@ test('fail-closed: never calls browsingData.remove when origins list is empty, a
     /Fail-closed/
   );
 });
+
+test('cache-only rule (cleanHistory: false) caps origin-discovery history scan instead of scanning all pages', async () => {
+  const now = Date.now();
+  const largeHistory = Array.from({ length: 60 }, (_, idx) => ({
+    url: `https://heavy-site.org/p/${idx}`,
+    lastVisitTime: now - idx * 1000
+  }));
+
+  const mockChrome = createMockChrome({ history: largeHistory });
+  const { rule } = await addRule({
+    domain: 'heavy-site.org',
+    cleanHistory: false,
+    cleanCache: true
+  }, mockChrome);
+
+  const res = await executeRuleCleanup(rule, {
+    trigger: TRIGGER_REASONS.TAB_CLOSE,
+    customChrome: mockChrome,
+    batchSize: 10,
+    maxPages: 50
+  });
+
+  assert.equal(res.status, TASK_STATUS.SUCCESS);
+  assert.equal(res.deletedHistoryCount, 0);
+  assert.equal(res.cacheStatus, CACHE_STATUS.CLEANED);
+  // Capped to LIMITS.ORIGIN_DISCOVERY_MAX_PAGES (2 pages), NOT 6 pages!
+  assert.equal(mockChrome.__test.calls.historySearch.length, 2);
+  assert.equal(mockChrome.__test.getHistory().length, 60);
+});

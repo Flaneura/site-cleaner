@@ -28,13 +28,24 @@ export function createMockChrome(initialState = {}) {
     windowsOnRemoved: [],
     runtimeOnInstalled: [],
     runtimeOnStartup: [],
-    runtimeOnMessage: []
+    runtimeOnMessage: [],
+    storageOnChanged: []
   };
 
   let failHistoryDelete = initialState.failHistoryDelete || false;
   let failBrowsingDataRemove = initialState.failBrowsingDataRemove || false;
 
-  function makeStorageArea(backing) {
+  function emitStorageChanges(changes, areaName) {
+    if (Object.keys(changes).length === 0) return;
+    const clonedChanges = structuredClone(changes);
+    queueMicrotask(() => {
+      for (const fn of listeners.storageOnChanged) {
+        fn(clonedChanges, areaName);
+      }
+    });
+  }
+
+  function makeStorageArea(backing, areaName) {
     return {
       async get(keys) {
         if (keys === undefined || keys === null) {
@@ -55,20 +66,35 @@ export function createMockChrome(initialState = {}) {
         return out;
       },
       async set(items) {
+        const changes = {};
         for (const [k, v] of Object.entries(items)) {
-          backing[k] = structuredClone(v);
+          const oldValue = Object.prototype.hasOwnProperty.call(backing, k)
+            ? structuredClone(backing[k])
+            : undefined;
+          const newValue = structuredClone(v);
+          backing[k] = newValue;
+          changes[k] = { oldValue, newValue };
         }
+        emitStorageChanges(changes, areaName);
       },
       async remove(keys) {
         const list = Array.isArray(keys) ? keys : [keys];
+        const changes = {};
         for (const k of list) {
-          delete backing[k];
+          if (Object.prototype.hasOwnProperty.call(backing, k)) {
+            changes[k] = { oldValue: structuredClone(backing[k]), newValue: undefined };
+            delete backing[k];
+          }
         }
+        emitStorageChanges(changes, areaName);
       },
       async clear() {
+        const changes = {};
         for (const k of Object.keys(backing)) {
+          changes[k] = { oldValue: structuredClone(backing[k]), newValue: undefined };
           delete backing[k];
         }
+        emitStorageChanges(changes, areaName);
       }
     };
   }
@@ -87,8 +113,9 @@ export function createMockChrome(initialState = {}) {
 
   const mockChrome = {
     storage: {
-      local: makeStorageArea(localData),
-      session: makeStorageArea(sessionData)
+      local: makeStorageArea(localData, 'local'),
+      session: makeStorageArea(sessionData, 'session'),
+      onChanged: makeEvent(listeners.storageOnChanged)
     },
     history: {
       async search(query) {

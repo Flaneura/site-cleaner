@@ -163,6 +163,12 @@ body {
   border: 1px solid transparent;
 }
 
+.btn:focus-visible,
+.btn-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .btn:disabled {
   opacity: 0.48;
   cursor: not-allowed;
@@ -337,6 +343,11 @@ body {
 
 .switch input:checked + .slider {
   background-color: var(--accent);
+}
+
+.switch input:focus-visible + .slider {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .switch input:checked + .slider::before {

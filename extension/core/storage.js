@@ -7,18 +7,25 @@ import {
   STORAGE_KEYS
 } from './constants.js';
 import {
+  inspectDomainInput,
   isValidRuleHostname,
   normalizeDomainInput,
   validateOriginForRule
 } from './domain.js';
 
 /**
- * Serializes read-modify-write mutations inside a single JS runtime context
- * so concurrent tab/window/UI events cannot overwrite each other.
+ * Serializes read-modify-write mutations across extension contexts (Service Worker, Popup, Options)
+ * using the native Web Locks API when operating on the real Chrome extension storage,
+ * falling back to an in-process promise chain for isolated test mocks.
  */
+const WEB_LOCK_NAME = 'site_cleaner_storage_mutex';
 let storageLockChain = Promise.resolve();
 
-export function withStorageLock(taskFn) {
+export function withStorageLock(taskFn, customChrome) {
+  const isDefaultBrowserChrome = !customChrome || customChrome === globalThis.chrome;
+  if (isDefaultBrowserChrome && typeof globalThis.navigator?.locks?.request === 'function') {
+    return globalThis.navigator.locks.request(WEB_LOCK_NAME, { mode: 'exclusive' }, async () => taskFn());
+  }
   const next = storageLockChain.then(() => taskFn(), () => taskFn());
   storageLockChain = next.catch(() => {});
   return next;
@@ -103,7 +110,7 @@ export async function updateSettings(patch, customChrome) {
     const updated = sanitizeSettings({ ...current, ...patch });
     await local.set({ [STORAGE_KEYS.SETTINGS]: updated });
     return updated;
-  });
+  }, customChrome);
 }
 
 export async function getRules(customChrome) {
@@ -123,15 +130,15 @@ export async function getRules(customChrome) {
 }
 
 export async function addRule(input, customChrome) {
-  const normalized = normalizeDomainInput(input?.domain ?? '');
-  if (!normalized.valid) {
-    return { ok: false, errorCode: normalized.errorCode };
+  const inspected = inspectDomainInput(input?.domain ?? '');
+  if (!inspected.valid) {
+    return { ok: false, errorCode: inspected.errorCode };
   }
 
   return withStorageLock(async () => {
     const local = getLocalArea(customChrome);
     const rules = await getRules(customChrome);
-    const existing = rules.find((r) => r.domain === normalized.domain);
+    const existing = rules.find((r) => r.domain === inspected.domain);
     if (existing) {
       return { ok: false, errorCode: 'DUPLICATE_DOMAIN', rule: existing };
     }
@@ -139,7 +146,7 @@ export async function addRule(input, customChrome) {
     const now = Date.now();
     const newRule = sanitizeRuleRecord({
       id: generateId('rule'),
-      domain: normalized.domain,
+      domain: inspected.domain,
       enabled: typeof input?.enabled === 'boolean' ? input.enabled : DEFAULT_RULE_OPTIONS.enabled,
       includeSubdomains: typeof input?.includeSubdomains === 'boolean'
         ? input.includeSubdomains
@@ -161,19 +168,39 @@ export async function addRule(input, customChrome) {
     rules.push(newRule);
     const updates = { [STORAGE_KEYS.RULES]: rules };
 
-    // If user typed a full URL with explicit origin, record it right away
-    if (normalized.extractedOrigin && validateOriginForRule(normalized.extractedOrigin, newRule)) {
+    // Record initial origins when user typed an explicit URL or host:port
+    const seedOrigins = [];
+    if (inspected.extractedOrigin && validateOriginForRule(inspected.extractedOrigin, newRule)) {
+      seedOrigins.push(inspected.extractedOrigin);
+    } else if (!inspected.hasExplicitScheme && inspected.explicitPort) {
+      for (const proto of ['http:', 'https:']) {
+        try {
+          const candidate = new URL(`${proto}//${inspected.domain}:${inspected.explicitPort}`).origin;
+          if (validateOriginForRule(candidate, newRule) && !seedOrigins.includes(candidate)) {
+            seedOrigins.push(candidate);
+          }
+        } catch {
+          // Ignore invalid port combinations
+        }
+      }
+    }
+
+    if (seedOrigins.length > 0) {
       const obsData = await local.get(STORAGE_KEYS.OBSERVED_ORIGINS);
       const obsMap = (obsData[STORAGE_KEYS.OBSERVED_ORIGINS] && typeof obsData[STORAGE_KEYS.OBSERVED_ORIGINS] === 'object')
         ? { ...obsData[STORAGE_KEYS.OBSERVED_ORIGINS] }
         : {};
-      obsMap[newRule.id] = [normalized.extractedOrigin];
+      obsMap[newRule.id] = seedOrigins;
       updates[STORAGE_KEYS.OBSERVED_ORIGINS] = obsMap;
     }
 
     await local.set(updates);
-    return { ok: true, rule: newRule };
-  });
+    return {
+      ok: true,
+      rule: newRule,
+      hadExplicitPort: Boolean(inspected.explicitPort)
+    };
+  }, customChrome);
 }
 
 export async function updateRule(ruleId, patch, customChrome) {
@@ -240,7 +267,7 @@ export async function updateRule(ruleId, patch, customChrome) {
 
     await local.set(updates);
     return { ok: true, rule: updatedRule };
-  });
+  }, customChrome);
 }
 
 export async function deleteRule(ruleId, customChrome) {
@@ -278,7 +305,7 @@ export async function deleteRule(ruleId, customChrome) {
       [STORAGE_KEYS.PENDING_TASKS]: pendingMap
     });
     return { ok: true };
-  });
+  }, customChrome);
 }
 
 export async function markRuleCleaned(ruleId, status, timestamp = Date.now(), customChrome) {
@@ -294,7 +321,7 @@ export async function markRuleCleaned(ruleId, status, timestamp = Date.now(), cu
     };
     await local.set({ [STORAGE_KEYS.RULES]: rules });
     return rules[idx];
-  });
+  }, customChrome);
 }
 
 export async function getObservedOriginsForRule(rule, customChrome) {
@@ -331,7 +358,7 @@ export async function recordObservedOriginsForRules(matchingRules, originStr, cu
     if (changed) {
       await local.set({ [STORAGE_KEYS.OBSERVED_ORIGINS]: obsMap });
     }
-  });
+  }, customChrome);
 }
 
 export async function pruneObservedOriginsForRule(ruleId, originsToRemove, originsToKeep = [], customChrome) {
@@ -350,7 +377,7 @@ export async function pruneObservedOriginsForRule(ruleId, originsToRemove, origi
       delete obsMap[ruleId];
     }
     await local.set({ [STORAGE_KEYS.OBSERVED_ORIGINS]: obsMap });
-  });
+  }, customChrome);
 }
 
 /**
@@ -395,7 +422,7 @@ export async function recordCleanupResult(rawEntry, customChrome) {
 
     await local.set(updates);
     return safeEntry;
-  });
+  }, customChrome);
 }
 
 export async function getLogs(customChrome) {
@@ -408,7 +435,7 @@ export async function clearLogs(customChrome) {
   return withStorageLock(async () => {
     const local = getLocalArea(customChrome);
     await local.set({ [STORAGE_KEYS.LOGS]: [] });
-  });
+  }, customChrome);
 }
 
 export async function getLastSummary(customChrome) {
@@ -429,7 +456,7 @@ export async function setTabStateMap(nextMap, customChrome) {
   return withStorageLock(async () => {
     const local = getLocalArea(customChrome);
     await local.set({ [STORAGE_KEYS.TAB_STATE]: nextMap || {} });
-  });
+  }, customChrome);
 }
 
 export async function mutateTrackingState(mutatorFn, customChrome) {
@@ -455,25 +482,27 @@ export async function mutateTrackingState(mutatorFn, customChrome) {
       [STORAGE_KEYS.OBSERVED_ORIGINS]: state.observedOrigins
     });
     return result;
-  });
+  }, customChrome);
 }
 
 export async function checkAndMarkBrowserSessionBoot(customChrome) {
-  const session = getSessionArea(customChrome);
-  if (!session) {
-    return { isFreshBrowserBoot: false };
-  }
-  const existing = await session.get(SESSION_KEYS.BOOT_STATE);
-  if (existing?.[SESSION_KEYS.BOOT_STATE]?.initialized) {
-    return { isFreshBrowserBoot: false, bootState: existing[SESSION_KEYS.BOOT_STATE] };
-  }
-  const bootState = {
-    initialized: true,
-    bootId: generateId('boot'),
-    startedAt: Date.now()
-  };
-  await session.set({ [SESSION_KEYS.BOOT_STATE]: bootState });
-  return { isFreshBrowserBoot: true, bootState };
+  return withStorageLock(async () => {
+    const session = getSessionArea(customChrome);
+    if (!session) {
+      return { isFreshBrowserBoot: false };
+    }
+    const existing = await session.get(SESSION_KEYS.BOOT_STATE);
+    if (existing?.[SESSION_KEYS.BOOT_STATE]?.initialized) {
+      return { isFreshBrowserBoot: false, bootState: existing[SESSION_KEYS.BOOT_STATE] };
+    }
+    const bootState = {
+      initialized: true,
+      bootId: generateId('boot'),
+      startedAt: Date.now()
+    };
+    await session.set({ [SESSION_KEYS.BOOT_STATE]: bootState });
+    return { isFreshBrowserBoot: true, bootState };
+  }, customChrome);
 }
 
 /**
@@ -617,5 +646,5 @@ export async function importConfiguration(payload, { mode = 'merge' } = {}, cust
       updatedCount,
       totalRules: nextRules.length
     };
-  });
+  }, customChrome);
 }

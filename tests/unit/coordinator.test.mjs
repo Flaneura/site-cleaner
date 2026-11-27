@@ -240,3 +240,77 @@ test('Concurrency & deduplication: closing 5 tabs simultaneously executes only 1
   assert.equal(logs.length, 1);
   assert.equal(logs[0].deletedHistoryCount, 2);
 });
+
+test('Privacy minimization: sc_tab_state never stores full URLs and ignores unconfigured websites', async () => {
+  const mockChrome = createMockChrome();
+  await addRule({ domain: 'configured.org' }, mockChrome);
+  await updateSettings({ modeLeaveSite: true }, mockChrome);
+
+  const sw = createCoordinator({ customChrome: mockChrome });
+  sw.registerListeners();
+  await sw.ensureReady();
+
+  // Visit an unconfigured site with sensitive query params
+  await mockChrome.__test.emitTabUpdated(
+    1,
+    { url: 'https://private-bank.example/account?oauth_code=secret123#vault', status: 'complete' },
+    { id: 1, windowId: 1, url: 'https://private-bank.example/account?oauth_code=secret123#vault' }
+  );
+
+  let rawLocal = mockChrome.__test.getLocalRaw();
+  assert.deepEqual(rawLocal.sc_tab_state, {}, 'Unconfigured site must never be stored in sc_tab_state');
+
+  // Visit configured site with sensitive path/query
+  await mockChrome.__test.emitTabUpdated(
+    2,
+    { url: 'https://configured.org/reset-password?token=xyz987#step2', status: 'complete' },
+    { id: 2, windowId: 1, url: 'https://configured.org/reset-password?token=xyz987#step2' }
+  );
+
+  rawLocal = mockChrome.__test.getLocalRaw();
+  const storedTab = rawLocal.sc_tab_state['2'];
+  assert.equal(storedTab.hostname, 'configured.org');
+  assert.equal(storedTab.origin, 'https://configured.org');
+  assert.equal(storedTab.url, undefined, 'Full URL must NEVER be persisted in sc_tab_state');
+  assert.equal(JSON.stringify(rawLocal).includes('xyz987'), false, 'Query token must NEVER appear anywhere in storage');
+});
+
+test('pendingUrl tracking & bounded retry cap prevent lost tab closes and infinite failure loops', async () => {
+  const mockChrome = createMockChrome({
+    history: [{ url: 'https://retry-cap.org/page', lastVisitTime: Date.now() - 1000 }]
+  });
+  await addRule({ domain: 'retry-cap.org' }, mockChrome);
+
+  const sw = createCoordinator({ customChrome: mockChrome });
+  sw.registerListeners();
+  await sw.ensureReady();
+
+  // Simulate tab created with pendingUrl, followed by transient empty loading event before close
+  mockChrome.__test.setTabs([{ id: 55, windowId: 1, url: '', pendingUrl: 'https://retry-cap.org/page' }]);
+  await sw.handleTabCreated({ id: 55, windowId: 1, url: '', pendingUrl: 'https://retry-cap.org/page' });
+  await sw.handleTabUpdated(55, { status: 'loading' }, { id: 55, windowId: 1, url: '', pendingUrl: '' });
+
+  // Inject persistent browsingData failure -> task should fail and stay queued up to MAX_TASK_ATTEMPTS (3), then retire!
+  mockChrome.__test.setFailures({ historyDelete: false, browsingDataRemove: true });
+  mockChrome.__test.setTabs([]);
+  await sw.handleTabRemoved(55, { windowId: 1, isWindowClosing: false }); // Attempt 1
+
+  assert.equal(Object.keys(mockChrome.__test.getLocalRaw().sc_pending_tasks).length, 1);
+  assert.equal(mockChrome.__test.getLocalRaw().sc_pending_tasks[Object.keys(mockChrome.__test.getLocalRaw().sc_pending_tasks)[0]].attempts, 1);
+
+  // Wake up #2 -> Attempt 2
+  const swWake2 = createCoordinator({ customChrome: mockChrome });
+  await swWake2.ensureReady();
+  assert.equal(Object.keys(mockChrome.__test.getLocalRaw().sc_pending_tasks).length, 1);
+
+  // Wake up #3 -> Attempt 3 reaches MAX_TASK_ATTEMPTS (3) -> retired from pendingTasks!
+  const swWake3 = createCoordinator({ customChrome: mockChrome });
+  await swWake3.ensureReady();
+  assert.deepEqual(mockChrome.__test.getLocalRaw().sc_pending_tasks, {});
+
+  // Wake up #4 -> Zero further retries!
+  const callsBeforeWake4 = mockChrome.__test.calls.browsingDataRemove.length;
+  const swWake4 = createCoordinator({ customChrome: mockChrome });
+  await swWake4.ensureReady();
+  assert.equal(mockChrome.__test.calls.browsingDataRemove.length, callsBeforeWake4);
+});

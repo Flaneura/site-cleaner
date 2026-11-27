@@ -2,7 +2,7 @@
 
 轻量、安全、零外部依赖的 Chrome 浏览器扩展（Manifest V3），用于**自动或手动清理指定网站的浏览历史（Browsing History）与 HTTP 缓存（HTTP Cache）**，同时完整保留 Cookie、LocalStorage、IndexedDB 等登录凭证与站点存储状态。
 
-当前版本：**v0.1.0**
+当前版本：**v0.1.1**
 
 ---
 
@@ -55,7 +55,7 @@
 1. 打开 Chrome 浏览器，访问 `chrome://extensions/`。
 2. 打开右上角的 **开发者模式（Developer mode）** 开关。
 3. 点击左上角 **加载已解压的扩展程序（Load unpacked）**。
-4. 选择本项目下的 `extension` 目录（或解压 `SiteCleaner-v0.1.0.zip` 后的目录）。
+4. 选择本项目下的 `extension` 目录（或运行 `npm run pack` 后解压 `dist/SiteCleaner-v0.1.1.zip` 得到的目录）。
 5. 将工具栏中的 **Site Cleaner** 图标固定到地址栏旁即可使用。
 
 ### 日常使用

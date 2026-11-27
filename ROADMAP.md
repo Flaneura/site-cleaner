@@ -1,6 +1,13 @@
 # Site Cleaner 开发路线图 (ROADMAP)
 
-## 当前版本：v0.1.0 (MVP 已完成发布)
+## 当前版本：v0.1.1 (代码审计加固版已发布)
+
+### Phase 6.1：v0.1.1 全量代码审计修复与质量加固
+- [x] **隐私存储严格最小化**：移除 `sc_tab_state` 中未使用的完整 `url` 字段，且仅追踪已配置规则的网站标签页，彻底对齐 `PRIVACY.md`
+- [x] **跨上下文并发互斥锁**：引入原生 Web Locks API（`navigator.locks`）串行化 Service Worker、Popup 与 Options 对 `chrome.storage` 的读写操作
+- [x] **状态机与清理引擎加固**：修复启动补偿清表与入队原子性、为 `pendingTasks` 增加重试上限防死循环、修复 `tabs.onUpdated` 的 `pendingUrl` 追踪、支持并发中途增量历史清扫，并限制仅清缓存规则的历史扫描页数
+- [x] **交互体验、IPv6 与无障碍完善**：支持标准 IPv6 字面量（如 `[::1]`）与带端口输入初始 Origin 记录；修复设置页手动清理失败状态提示与 `storage.onChanged` 防抖焦点保持；补齐键盘焦点环、弹窗 `Esc` 关闭与 ARIA 标签
+- [x] **跨平台构建与测试覆盖**：实现零外部二进制依赖的纯 Node 跨平台 ZIP 打包器（输出至 `dist/`）并新增多语言词条与 UI 反馈单元测试
 
 ### Phase 0：项目初始化、Git、文档、官方 API 可行性验证
 - [x] 创建独立项目目录 `SiteCleaner` 并初始化 Git 仓库

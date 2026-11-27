@@ -1,4 +1,4 @@
-export const APP_VERSION = '0.1.0';
+export const APP_VERSION = '0.1.1';
 
 export const STORAGE_KEYS = Object.freeze({
   SETTINGS: 'sc_settings',
@@ -37,7 +37,10 @@ export const LIMITS = Object.freeze({
   MAX_LOG_ENTRIES: 100,
   MAX_ORIGINS_PER_RULE: 200,
   HISTORY_SEARCH_BATCH_SIZE: 1000,
-  MAX_HISTORY_PAGES: 200
+  MAX_HISTORY_PAGES: 200,
+  ORIGIN_DISCOVERY_BATCH_SIZE: 200,
+  ORIGIN_DISCOVERY_MAX_PAGES: 2,
+  MAX_TASK_ATTEMPTS: 3
 });
 
 export const TRIGGER_REASONS = Object.freeze({

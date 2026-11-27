@@ -1,7 +1,7 @@
 # 测试验证报告 (TEST_REPORT.md)
 
-测试日期：2026-11-26  
-测试版本：Site Cleaner v0.1.0  
+测试日期：2026-11-27  
+测试版本：Site Cleaner v0.1.1  
 真实浏览器测试环境：Google Chrome 158.0.8127.37（macOS，独立临时 `--user-data-dir` 隔离 Profile，零触碰宿主机主浏览器配置）
 
 ---
@@ -10,7 +10,7 @@
 
 | 测试层级 | 执行命令 | 用例数 | 通过数 | 结果 |
 | :--- | :--- | :---: | :---: | :---: |
-| 核心逻辑与状态机单元测试 | `node --test tests/unit/*.test.mjs` | 12 | 12 | 全部通过 |
+| 核心逻辑、IPv6、隐私脱敏、重试上限与国际化单元测试 | `node --test tests/unit/*.test.mjs` | 18 | 18 | 全部通过 |
 | 静态安全与权限合规审计测试 | `node --test tests/security/*.test.mjs` | 3 | 3 | 全部通过 |
 | 真实 Chrome 浏览器端到端验收测试 | `node tests/e2e/run-chrome-e2e.mjs` | 15 (+2 附加项) | 15 (+2) | 全部通过 |
 

@@ -20,7 +20,10 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXTENSION_PATH = path.resolve(__dirname, '../../extension');
-const REPORT_JSON_PATH = path.resolve(__dirname, '../../docs/e2e-results.json');
+const SHOULD_UPDATE_DOCS_REPORT = process.argv.includes('--update-report');
+const REPORT_JSON_PATH = SHOULD_UPDATE_DOCS_REPORT
+  ? path.resolve(__dirname, '../../docs/e2e-results.json')
+  : path.join(os.tmpdir(), 'site-cleaner-e2e-results.json');
 const CHROME_BIN = process.env.CHROME_BIN
   || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 

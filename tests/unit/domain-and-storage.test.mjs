@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   findMatchingRulesForHostname,
   isHostnameMatchingRule,
+  isIPv6Address,
   isUrlMatchingRule,
   normalizeDomainInput,
   parseHttpUrl,
@@ -200,4 +201,45 @@ test('storage CRUD, duplicate prevention, log sanitization, and config import/ex
   assert.equal((await getRules(mockChrome)).length, 1);
 
   assert.equal(parseHttpUrl('chrome://version'), null);
+});
+
+test('IPv6 loopback & literals normalize canonically, never match subdomains, and seed host:port origins', async () => {
+  assert.equal(isIPv6Address('[::1]'), true);
+  assert.equal(isIPv6Address('[2001:db8::1]'), true);
+  assert.equal(isIPv6Address('[2001:0db8:0:0::1]'), false); // non-canonical
+  assert.equal(isIPv6Address('[not-ipv6]'), false);
+
+  assert.deepEqual(normalizeDomainInput('http://[::1]:3000/dev?x=1'), {
+    valid: true,
+    domain: '[::1]',
+    extractedOrigin: 'http://[::1]:3000'
+  });
+  assert.deepEqual(normalizeDomainInput('::1'), {
+    valid: true,
+    domain: '[::1]',
+    extractedOrigin: undefined
+  });
+  assert.deepEqual(normalizeDomainInput('[2001:0DB8:0:0::1]:8443'), {
+    valid: true,
+    domain: '[2001:db8::1]',
+    extractedOrigin: undefined
+  });
+  assert.equal(normalizeDomainInput('[::1::2]').valid, false);
+
+  const ipv6Rule = { domain: '[::1]', includeSubdomains: true, enabled: true };
+  assert.equal(isHostnameMatchingRule('[::1]', ipv6Rule), true);
+  assert.equal(isUrlMatchingRule('http://[::1]:5173/index.html', ipv6Rule), true);
+  assert.equal(validateOriginForRule('http://[::1]:5173', ipv6Rule), true);
+  assert.equal(isHostnameMatchingRule('foo.[::1]', ipv6Rule), false);
+
+  // Port-bearing input without scheme seeds both http and https origins and flags hadExplicitPort
+  const mockChrome = createMockChrome();
+  const portRes = await addRule({ domain: 'localhost:3000' }, mockChrome);
+  assert.equal(portRes.ok, true);
+  assert.equal(portRes.hadExplicitPort, true);
+  assert.equal(portRes.rule.domain, 'localhost');
+  assert.deepEqual(
+    await getObservedOriginsForRule(portRes.rule, mockChrome),
+    ['http://localhost:3000', 'https://localhost:3000']
+  );
 });

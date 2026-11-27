@@ -1,8 +1,11 @@
-import { TRIGGER_REASONS } from '../core/constants.js';
+import { APP_VERSION, STORAGE_KEYS, TRIGGER_REASONS } from '../core/constants.js';
+import { findMatchingRulesForHostname } from '../core/domain.js';
 import {
   applyTheme,
   applyTranslationsToDom,
   createTranslator,
+  formatBatchCleanupOutcome,
+  formatSingleCleanupOutcome,
   formatTimestamp,
   resolveLanguage
 } from '../core/i18n.js';
@@ -19,6 +22,12 @@ import {
   updateSettings
 } from '../core/storage.js';
 
+const UI_RELEVANT_STORAGE_KEYS = new Set([
+  STORAGE_KEYS.SETTINGS,
+  STORAGE_KEYS.RULES,
+  STORAGE_KEYS.LOGS
+]);
+
 const state = {
   settings: null,
   rules: [],
@@ -28,7 +37,12 @@ const state = {
   pendingImportMode: 'merge'
 };
 
+let toastTimer = null;
+let reloadTimer = null;
+let lastModalTriggerEl = null;
+
 const els = {
+  appVersionPill: document.getElementById('appVersionPill'),
   statusToast: document.getElementById('statusToast'),
   optGlobalEnabled: document.getElementById('optGlobalEnabled'),
   btnCleanAllRules: document.getElementById('btnCleanAllRules'),
@@ -63,10 +77,19 @@ const els = {
   btnCancelEdit: document.getElementById('btnCancelEdit')
 };
 
+if (els.appVersionPill) {
+  const ver = globalThis.chrome?.runtime?.getManifest?.().version || APP_VERSION;
+  els.appVersionPill.textContent = `v${ver}`;
+}
+
 function showToast(message, isError = false) {
+  clearTimeout(toastTimer);
   els.statusToast.textContent = message;
   els.statusToast.classList.toggle('is-error', isError);
   els.statusToast.hidden = false;
+  toastTimer = setTimeout(() => {
+    els.statusToast.hidden = true;
+  }, isError ? 8000 : 4500);
 }
 
 async function syncTabsInBackground() {
@@ -78,6 +101,8 @@ async function syncTabsInBackground() {
 }
 
 async function loadAll() {
+  const prevFocusKey = document.activeElement?.dataset?.focusKey || null;
+
   const [settings, rules, logs] = await Promise.all([
     getSettings(),
     getRules(),
@@ -91,11 +116,16 @@ async function loadAll() {
   state.t = createTranslator(settings.language);
 
   applyTheme(settings.theme);
-  applyTranslationsToDom(document, state.t);
+  applyTranslationsToDom(document, state.t, state.lang);
 
   renderControls();
   renderRulesTable();
   renderLogsTable();
+
+  if (prevFocusKey) {
+    const restored = document.querySelector(`[data-focus-key="${CSS.escape(prevFocusKey)}"]`);
+    restored?.focus?.();
+  }
 }
 
 function renderControls() {
@@ -109,11 +139,17 @@ function renderControls() {
   els.optLoggingEnabled.checked = settings.loggingEnabled;
 }
 
-function createCheckboxCell(checked, onChange) {
+function createCheckboxCell(checked, ariaLabel, focusKey, onChange) {
   const td = document.createElement('td');
   const input = document.createElement('input');
   input.type = 'checkbox';
   input.checked = Boolean(checked);
+  if (ariaLabel) {
+    input.setAttribute('aria-label', ariaLabel);
+  }
+  if (focusKey) {
+    input.dataset.focusKey = focusKey;
+  }
   input.addEventListener('change', () => onChange(input.checked, input));
   td.appendChild(input);
   return td;
@@ -137,39 +173,59 @@ function renderRulesTable() {
     tdDomain.textContent = rule.domain;
     tr.appendChild(tdDomain);
 
-    tr.appendChild(createCheckboxCell(rule.enabled, async (checked) => {
-      const res = await updateRule(rule.id, { enabled: checked });
-      if (!res.ok) {
-        showToast(t(`err_${res.errorCode}`), true);
+    tr.appendChild(createCheckboxCell(
+      rule.enabled,
+      t('ariaToggleRuleEnabled', { domain: rule.domain }),
+      `${rule.id}:enabled`,
+      async (checked) => {
+        const res = await updateRule(rule.id, { enabled: checked });
+        if (!res.ok) {
+          showToast(t(`err_${res.errorCode}`), true);
+        }
+        await syncTabsInBackground();
+        await loadAll();
       }
-      await syncTabsInBackground();
-      await loadAll();
-    }));
+    ));
 
-    tr.appendChild(createCheckboxCell(rule.includeSubdomains, async (checked) => {
-      const res = await updateRule(rule.id, { includeSubdomains: checked });
-      if (!res.ok) {
-        showToast(t(`err_${res.errorCode}`), true);
+    tr.appendChild(createCheckboxCell(
+      rule.includeSubdomains,
+      t('ariaToggleRuleSubdomains', { domain: rule.domain }),
+      `${rule.id}:subdomains`,
+      async (checked) => {
+        const res = await updateRule(rule.id, { includeSubdomains: checked });
+        if (!res.ok) {
+          showToast(t(`err_${res.errorCode}`), true);
+        }
+        await syncTabsInBackground();
+        await loadAll();
       }
-      await syncTabsInBackground();
-      await loadAll();
-    }));
+    ));
 
-    tr.appendChild(createCheckboxCell(rule.cleanHistory, async (checked) => {
-      const res = await updateRule(rule.id, { cleanHistory: checked });
-      if (!res.ok) {
-        showToast(t(`err_${res.errorCode}`), true);
+    tr.appendChild(createCheckboxCell(
+      rule.cleanHistory,
+      t('ariaToggleRuleHistory', { domain: rule.domain }),
+      `${rule.id}:history`,
+      async (checked) => {
+        const res = await updateRule(rule.id, { cleanHistory: checked });
+        if (!res.ok) {
+          showToast(t(`err_${res.errorCode}`), true);
+        }
+        await loadAll();
       }
-      await loadAll();
-    }));
+    ));
 
-    tr.appendChild(createCheckboxCell(rule.cleanCache, async (checked) => {
-      const res = await updateRule(rule.id, { cleanCache: checked });
-      if (!res.ok) {
-        showToast(t(`err_${res.errorCode}`), true);
+    tr.appendChild(createCheckboxCell(
+      rule.cleanCache,
+      t('ariaToggleRuleCache', { domain: rule.domain }),
+      `${rule.id}:cache`,
+      async (checked) => {
+        const res = await updateRule(rule.id, { cleanCache: checked });
+        if (!res.ok) {
+          showToast(t(`err_${res.errorCode}`), true);
+        }
+        await loadAll();
       }
-      await loadAll();
-    }));
+    ));
 
     const tdLast = document.createElement('td');
     tdLast.textContent = rule.lastCleanedAt
@@ -184,6 +240,7 @@ function renderRulesTable() {
     const btnClean = document.createElement('button');
     btnClean.type = 'button';
     btnClean.className = 'btn btn-secondary btn-sm';
+    btnClean.dataset.focusKey = `${rule.id}:clean`;
     btnClean.textContent = t('btnCleanRule');
     btnClean.addEventListener('click', async () => {
       btnClean.disabled = true;
@@ -193,11 +250,10 @@ function renderRulesTable() {
           ruleId: rule.id,
           trigger: TRIGGER_REASONS.MANUAL_RULE
         });
-        if (res?.ok) {
-          showToast(t('toastCleanSuccess', { count: res.result?.deletedHistoryCount ?? 0 }));
-        } else {
-          showToast(t('toastCleanFailed', { detail: res?.error || 'Error' }), true);
-        }
+        const outcome = formatSingleCleanupOutcome(res, t);
+        showToast(outcome.message, outcome.isError);
+      } catch (err) {
+        showToast(t('toastCleanFailed', { detail: err?.message || String(err) }), true);
       } finally {
         await loadAll();
       }
@@ -206,8 +262,9 @@ function renderRulesTable() {
     const btnEdit = document.createElement('button');
     btnEdit.type = 'button';
     btnEdit.className = 'btn btn-ghost btn-sm';
+    btnEdit.dataset.focusKey = `${rule.id}:edit`;
     btnEdit.textContent = t('btnEdit');
-    btnEdit.addEventListener('click', () => openEditModal(rule));
+    btnEdit.addEventListener('click', () => openEditModal(rule, btnEdit));
 
     const btnDel = document.createElement('button');
     btnDel.type = 'button';
@@ -275,7 +332,8 @@ function renderLogsTable() {
   }
 }
 
-function openEditModal(rule) {
+function openEditModal(rule, triggerEl = null) {
+  lastModalTriggerEl = triggerEl;
   els.editRuleId.value = rule.id;
   els.editDomainInput.value = rule.domain;
   els.editEnabledChk.checked = rule.enabled;
@@ -283,10 +341,18 @@ function openEditModal(rule) {
   els.editHistoryChk.checked = rule.cleanHistory;
   els.editCacheChk.checked = rule.cleanCache;
   els.editModalBackdrop.hidden = false;
+  els.editDomainInput.focus();
 }
 
 function closeEditModal() {
   els.editModalBackdrop.hidden = true;
+  if (lastModalTriggerEl?.isConnected) {
+    lastModalTriggerEl.focus();
+  } else if (lastModalTriggerEl?.dataset?.focusKey) {
+    const fallback = document.querySelector(`[data-focus-key="${CSS.escape(lastModalTriggerEl.dataset.focusKey)}"]`);
+    fallback?.focus?.();
+  }
+  lastModalTriggerEl = null;
 }
 
 // Event bindings
@@ -304,12 +370,24 @@ els.addRuleForm.addEventListener('submit', async (e) => {
     return;
   }
 
+  const parentCover = findMatchingRulesForHostname(res.rule.domain, state.rules, { onlyEnabled: true })
+    .find((r) => r.domain !== res.rule.domain);
+
   els.inputNewDomain.value = '';
   els.chkNewSubdomains.checked = false;
   els.chkNewHistory.checked = true;
   els.chkNewCache.checked = true;
   await syncTabsInBackground();
-  showToast(state.t('toastRuleAdded'));
+  if (parentCover) {
+    showToast(state.t('toastRuleAddedSubdomainCovered', {
+      domain: res.rule.domain,
+      parent: parentCover.domain
+    }));
+  } else if (res.hadExplicitPort) {
+    showToast(state.t('toastRuleAddedWithPortHint', { domain: res.rule.domain }));
+  } else {
+    showToast(state.t('toastRuleAdded'));
+  }
   await loadAll();
 });
 
@@ -326,12 +404,10 @@ els.btnCleanAllRules.addEventListener('click', async () => {
   els.btnCleanAllRules.disabled = true;
   try {
     const res = await chrome.runtime.sendMessage({ type: 'SC_CLEAN_ALL_RULES' });
-    if (res?.ok) {
-      showToast(state.t('toastCleanSuccess', { count: res.summary?.totalDeletedHistory ?? 0 }));
-    } else {
-      const msg = res?.errorCode ? state.t(`err_${res.errorCode}`) : (res?.error || 'Error');
-      showToast(state.t('toastCleanFailed', { detail: msg }), true);
-    }
+    const outcome = formatBatchCleanupOutcome(res, state.t);
+    showToast(outcome.message, outcome.isError);
+  } catch (err) {
+    showToast(state.t('toastCleanFailed', { detail: err?.message || String(err) }), true);
   } finally {
     els.btnCleanAllRules.disabled = false;
     await loadAll();
@@ -416,7 +492,11 @@ els.fileImportInput.addEventListener('change', async () => {
     const parsed = JSON.parse(text);
     const res = await importConfiguration(parsed, { mode: state.pendingImportMode });
     if (!res.ok) {
-      showToast(state.t(`err_${res.errorCode}`), true);
+      if (res.errorCode === 'INVALID_RULE_IN_IMPORT' && res.invalidDomain) {
+        showToast(state.t('err_INVALID_RULE_IN_IMPORT_DETAIL', { domain: res.invalidDomain }), true);
+      } else {
+        showToast(state.t(`err_${res.errorCode}`), true);
+      }
       return;
     }
     await syncTabsInBackground();
@@ -434,6 +514,12 @@ els.fileImportInput.addEventListener('change', async () => {
 els.btnCancelEdit.addEventListener('click', closeEditModal);
 els.editModalBackdrop.addEventListener('click', (e) => {
   if (e.target === els.editModalBackdrop) {
+    closeEditModal();
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !els.editModalBackdrop.hidden) {
+    e.preventDefault();
     closeEditModal();
   }
 });
@@ -459,11 +545,15 @@ els.editRuleForm.addEventListener('submit', async (e) => {
   await loadAll();
 });
 
-// Live update table & logs when background cleanup finishes
-chrome.storage.onChanged.addListener((_changes, areaName) => {
-  if (areaName === 'local') {
+// Live update table & logs only when UI-relevant storage keys change (debounced to prevent render thrashing)
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== 'local' || !changes) return;
+  const hasRelevantChange = Object.keys(changes).some((key) => UI_RELEVANT_STORAGE_KEYS.has(key));
+  if (!hasRelevantChange) return;
+  clearTimeout(reloadTimer);
+  reloadTimer = setTimeout(() => {
     loadAll();
-  }
+  }, 60);
 });
 
 loadAll();

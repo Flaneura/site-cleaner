@@ -1,6 +1,6 @@
 {
   "name": "site-cleaner",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Site Cleaner Chrome Extension (Manifest V3) - Auto & manual history and HTTP cache cleaner for configured websites while preserving login state.",
   "type": "module",

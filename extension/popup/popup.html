@@ -16,8 +16,8 @@
           <p id="globalStatusHint" class="brand-subtitle" data-i18n="globalActiveHint">自动清理运行中</p>
         </div>
       </div>
-      <label class="switch" title="Global Switch">
-        <input type="checkbox" id="globalToggle" checked>
+      <label class="switch" data-i18n-title="globalSwitchTitle" title="自动清理总开关">
+        <input type="checkbox" id="globalToggle" data-i18n-aria-label="globalSwitchTitle" checked>
         <span class="slider"></span>
       </label>
     </header>
@@ -37,8 +37,8 @@
       </div>
 
       <div id="confirmBox" class="confirm-box" hidden>
-        <div class="confirm-title" data-i18n="confirmUnconfiguredTitle">确认一次性清理范围</div>
-        <p class="confirm-desc" data-i18n="confirmUnconfiguredDesc"></p>
+        <div id="confirmTitle" class="confirm-title" data-i18n="confirmUnconfiguredTitle">确认一次性清理范围</div>
+        <p id="confirmDesc" class="confirm-desc" data-i18n="confirmUnconfiguredDesc"></p>
         <label class="check-row">
           <input type="checkbox" id="chkOneTimeHistory" checked>
           <span data-i18n="optCleanHistory">清理浏览历史 (History)</span>
@@ -58,7 +58,7 @@
       </div>
     </section>
 
-    <div id="feedbackBanner" class="feedback-banner" hidden></div>
+    <div id="feedbackBanner" class="feedback-banner" role="status" aria-live="polite" hidden></div>
 
     <section class="stats-grid">
       <div class="stat-item">
