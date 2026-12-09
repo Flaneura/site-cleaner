@@ -84,6 +84,7 @@
 
 ```text
 SiteCleaner/
+├── .github/workflows/      # GitHub Actions 自动化测试与打包校验工作流
 ├── extension/              # 可直接在 Chrome 开发者模式加载的扩展根目录
 │   ├── manifest.json       # Manifest V3 配置文件
 │   ├── icons/              # 扩展图标资源
@@ -94,6 +95,7 @@ SiteCleaner/
 ├── tests/                  # 单元测试、安全审计测试与真实 Chrome 集成测试脚本
 ├── scripts/                # 打包与图标构建辅助脚本
 ├── docs/                   # 官方 API 可行性验证、安全审计报告与测试报告
+├── LICENSE
 ├── README.md
 ├── ROADMAP.md
 ├── CHANGELOG.md
@@ -109,8 +111,28 @@ SiteCleaner/
 
 ```bash
 # 运行核心逻辑单元测试与静态安全审计
-node --test tests/unit/*.test.mjs tests/security/*.test.mjs
+npm test
 
 # 运行真实 Chrome 独立 Profile 端到端验证
-node tests/e2e/run-chrome-e2e.mjs
+npm run test:e2e
+
+# 构建可分发的扩展压缩包（输出至 dist/SiteCleaner-v0.1.1.zip）
+npm run pack
 ```
+
+---
+
+## 相关文档
+
+- [隐私政策与权限说明 (PRIVACY.md)](./PRIVACY.md)
+- [安全及权限审计报告 (docs/SECURITY_AUDIT.md)](./docs/SECURITY_AUDIT.md)
+- [测试验证报告 (docs/TEST_REPORT.md)](./docs/TEST_REPORT.md)
+- [已知技术限制说明 (docs/KNOWN_LIMITATIONS.md)](./docs/KNOWN_LIMITATIONS.md)
+- [版本变更记录 (CHANGELOG.md)](./CHANGELOG.md)
+- [开发路线图 (ROADMAP.md)](./ROADMAP.md)
+
+---
+
+## 开源协议
+
+本项目基于 [MIT License](./LICENSE) 开源。
