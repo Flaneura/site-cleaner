@@ -1,5 +1,7 @@
 # Site Cleaner
 
+**简体中文** · [English](./README.en.md)
+
 轻量、安全、零外部依赖的 Chrome 浏览器扩展（Manifest V3），用于**自动或手动清理指定网站的浏览历史（Browsing History）与 HTTP 缓存（HTTP Cache）**，同时完整保留 Cookie、LocalStorage、IndexedDB 等登录凭证与站点存储状态。
 
 当前版本：**v0.1.1**
@@ -103,7 +105,8 @@ SiteCleaner/
 ├── scripts/                # 打包与图标构建辅助脚本
 ├── docs/                   # 官方 API 可行性验证、安全审计报告与测试报告
 ├── LICENSE
-├── README.md
+├── README.md               # 默认中文说明
+├── README.en.md            # English README
 ├── ROADMAP.md
 ├── CHANGELOG.md
 ├── AGENTS.md
