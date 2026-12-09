@@ -1,4 +1,5 @@
 import {
+  CACHE_STATUS,
   LIMITS,
   STORAGE_KEYS,
   TASK_STATUS,
@@ -8,6 +9,7 @@ import { executeRuleCleanup } from './cleaner.js';
 import {
   findMatchingRulesForHostname,
   isUrlMatchingRule,
+  isRuleScopeAllowed,
   normalizeDomainInput,
   parseHttpUrl,
   validateOriginForRule
@@ -15,7 +17,9 @@ import {
 import {
   checkAndMarkBrowserSessionBoot,
   getRules,
+  getRuleRevision,
   getSettings,
+  migrateCleanupLogs,
   mutateTrackingState
 } from './storage.js';
 
@@ -48,7 +52,24 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
       persistRuleMetadata = true
     } = {}
   ) {
-    const dedupeKey = rule.id || `adhoc:${rule.domain}:${Boolean(rule.includeSubdomains)}`;
+    const revision = getRuleRevision(rule);
+    const dedupeKey = JSON.stringify([rule.id, revision]);
+    const isAutomatic = [
+      TRIGGER_REASONS.TAB_CLOSE, TRIGGER_REASONS.DOMAIN_LEAVE,
+      TRIGGER_REASONS.BROWSER_CLOSE, TRIGGER_REASONS.STARTUP_COMPENSATION
+    ].includes(trigger);
+    async function canContinue() {
+      if (!rule.id) return !isAutomatic;
+      const current = (await getRules(api)).find((item) => item.id === rule.id);
+      if (!current || getRuleRevision(current) !== revision) return false;
+      if (!isAutomatic) return true;
+      if (!current.enabled || !(await getSettings(api)).globalEnabled) return false;
+      if (trigger === TRIGGER_REASONS.BROWSER_CLOSE) {
+        const windows = await api.windows.getAll().catch(() => null);
+        return windows?.length === 0;
+      }
+      return true;
+    }
     const validExtraOrigins = extraOrigins.filter((o) => validateOriginForRule(o, rule));
 
     // Coalesce duplicate concurrent triggers (e.g. closing a window with multiple tabs of the same site)
@@ -73,26 +94,31 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
     const taskId = rule.id ? makeTaskId(rule.id) : null;
 
     const runPromise = (async () => {
+      if (!(await canContinue())) {
+        return { status: TASK_STATUS.SKIPPED, cacheStatus: CACHE_STATUS.SKIPPED_DISABLED, deletedHistoryCount: 0, errorCode: 'RULE_CHANGED' };
+      }
       if (persistTask && taskId) {
-        await mutateTrackingState((state) => {
+        const queued = await mutateTrackingState(async (state) => {
+          if (!(await canContinue())) return false;
           const prevTask = state.pendingTasks[taskId];
           const mergedOrigins = Array.from(new Set([
-            ...(prevTask?.origins || []),
+            ...(prevTask?.revision === revision ? prevTask.origins || [] : []),
             ...originsSet
           ]));
           state.pendingTasks[taskId] = {
             taskId,
             ruleId: rule.id,
-            domain: rule.domain,
-            includeSubdomains: Boolean(rule.includeSubdomains),
-            cleanHistory: Boolean(rule.cleanHistory),
-            cleanCache: Boolean(rule.cleanCache),
+            revision,
             origins: mergedOrigins,
             trigger,
-            attempts: prevTask?.attempts || 0,
-            createdAt: prevTask?.createdAt || Date.now()
+            attempts: prevTask?.revision === revision ? prevTask.attempts || 0 : 0,
+            createdAt: prevTask?.revision === revision ? prevTask.createdAt || Date.now() : Date.now()
           };
+          return true;
         }, api);
+        if (!queued) {
+          return { status: TASK_STATUS.SKIPPED, cacheStatus: CACHE_STATUS.SKIPPED_DISABLED, deletedHistoryCount: 0, errorCode: 'RULE_CHANGED' };
+        }
       }
 
       inFlightRecord.scanStarted = true;
@@ -110,16 +136,19 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
         },
         persistRuleMetadata,
         customChrome: api,
-        ...cleanerOptions
+        ...cleanerOptions,
+        canContinue
       });
 
       if (taskId) {
         // Check if any tabs for this rule are STILL open right now (e.g. manual clean while browsing, or restored tab)
         const stillOpen = await hasOpenMatchingTab(rule, null);
         await mutateTrackingState((state) => {
-          if (result.status === TASK_STATUS.SUCCESS || result.status === TASK_STATUS.SKIPPED) {
+          if (state.pendingTasks[taskId]?.revision !== revision) return;
+          if (result.status === TASK_STATUS.SUCCESS || result.status === TASK_STATUS.SKIPPED
+              || (result.status === TASK_STATUS.PARTIAL && result.cacheStatus === CACHE_STATUS.SKIPPED_NO_ORIGINS)) {
             delete state.pendingTasks[taskId];
-            if (!stillOpen) {
+            if (!stillOpen && state.sessionDirty[rule.id]?.revision === revision) {
               delete state.sessionDirty[rule.id];
             }
           } else {
@@ -129,7 +158,7 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
               const nextAttempts = (prevTask.attempts || 0) + 1;
               if (nextAttempts >= LIMITS.MAX_TASK_ATTEMPTS) {
                 delete state.pendingTasks[taskId];
-                if (!stillOpen) {
+                if (!stillOpen && state.sessionDirty[rule.id]?.revision === revision) {
                   delete state.sessionDirty[rule.id];
                 }
               } else {
@@ -195,6 +224,8 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
       windowId: tab.windowId ?? null,
       origin: parsed.origin,
       hostname: parsed.hostname,
+      ruleRevisions: Object.fromEntries(allConfiguredRules.filter((rule) => rule.enabled)
+        .map((rule) => [rule.id, getRuleRevision(rule)])),
       updatedAt: Date.now()
     };
 
@@ -208,7 +239,7 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
       }
       state.sessionDirty[rule.id] = {
         ruleId: rule.id,
-        domain: rule.domain,
+        revision: getRuleRevision(rule),
         markedAt: Date.now()
       };
     }
@@ -219,6 +250,7 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
    * (or resumes interrupted mid-flight tasks if SW woke up within the same browser session).
    */
   async function initializeInternal() {
+    await migrateCleanupLogs(api);
     const [{ isFreshBrowserBoot }, settings, rules, openTabs] = await Promise.all([
       checkAndMarkBrowserSessionBoot(api),
       getSettings(api),
@@ -231,35 +263,22 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
     if (isFreshBrowserBoot) {
       // Fresh browser startup (after normal exit, Cmd+Q, or crash/kill -9)
       const compensationTargets = await mutateTrackingState((state) => {
-        const prevTabs = Object.values(state.tabState || {});
-        const prevDirtyIds = Object.keys(state.sessionDirty || {});
-        const prevPendingTasks = Object.values(state.pendingTasks || {});
-
-        // Collect extra origins from tabs that were open when the previous browser session exited/crashed
         const extraOriginsByRuleId = new Map();
         const ruleIdsToCompensate = new Set();
-
-        for (const task of prevPendingTasks) {
-          if (task?.ruleId) {
-            ruleIdsToCompensate.add(task.ruleId);
-            extraOriginsByRuleId.set(task.ruleId, [...(task.origins || [])]);
+        for (const [taskId, task] of Object.entries(state.pendingTasks || {})) {
+          const rule = rulesById.get(task?.ruleId);
+          if (!rule?.enabled || task.revision !== getRuleRevision(rule) || (task.attempts || 0) >= LIMITS.MAX_TASK_ATTEMPTS) {
+            delete state.pendingTasks[taskId];
+            continue;
           }
+          ruleIdsToCompensate.add(rule.id);
+          extraOriginsByRuleId.set(rule.id, [...(task.origins || [])]);
         }
-
         if (settings.modeBrowserClose) {
-          for (const ruleId of prevDirtyIds) {
-            ruleIdsToCompensate.add(ruleId);
-          }
-          for (const prevTab of prevTabs) {
-            if (!prevTab?.hostname) continue;
-            const matched = findMatchingRulesForHostname(prevTab.hostname, rules, { onlyEnabled: true });
-            for (const r of matched) {
-              ruleIdsToCompensate.add(r.id);
-              if (prevTab.origin && validateOriginForRule(prevTab.origin, r)) {
-                const arr = extraOriginsByRuleId.get(r.id) || [];
-                if (!arr.includes(prevTab.origin)) arr.push(prevTab.origin);
-                extraOriginsByRuleId.set(r.id, arr);
-              }
+          for (const [id, dirty] of Object.entries(state.sessionDirty || {})) {
+            const rule = rulesById.get(id);
+            if (rule?.enabled && dirty?.revision === getRuleRevision(rule)) {
+              ruleIdsToCompensate.add(id);
             }
           }
         }
@@ -277,6 +296,7 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
           const rule = rulesById.get(ruleId);
           const taskId = makeTaskId(ruleId);
           if (rule && rule.enabled) {
+            const revision = getRuleRevision(rule);
             const extraOrigins = extraOriginsByRuleId.get(ruleId) || [];
             targets.push({ rule, extraOrigins });
             // Atomically persist compensation tasks inside this same lock transaction
@@ -286,10 +306,7 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
               state.pendingTasks[taskId] = {
                 taskId,
                 ruleId: rule.id,
-                domain: rule.domain,
-                includeSubdomains: Boolean(rule.includeSubdomains),
-                cleanHistory: Boolean(rule.cleanHistory),
-                cleanCache: Boolean(rule.cleanCache),
+                revision,
                 origins: Array.from(new Set([...(prevTask?.origins || []), ...extraOrigins])),
                 trigger: TRIGGER_REASONS.STARTUP_COMPENSATION,
                 attempts: prevTask?.attempts || 0,
@@ -324,7 +341,7 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
         const activePending = [];
         for (const [taskId, task] of Object.entries(state.pendingTasks || {})) {
           const rule = rulesById.get(task?.ruleId);
-          if (!rule || !rule.enabled || (task?.attempts || 0) >= LIMITS.MAX_TASK_ATTEMPTS) {
+          if (!rule?.enabled || task.revision !== getRuleRevision(rule) || (task.attempts || 0) >= LIMITS.MAX_TASK_ATTEMPTS) {
             delete state.pendingTasks[taskId];
           } else {
             activePending.push(task);
@@ -409,6 +426,7 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
 
     const prevRules = findMatchingRulesForHostname(prevRecord.hostname, rules, { onlyEnabled: true });
     for (const rule of prevRules) {
+      if (prevRecord.ruleRevisions?.[rule.id] !== getRuleRevision(rule)) continue;
       // If user navigated from example.com to sub.example.com and rule has includeSubdomains=true, still on same rule!
       if (nextParsed && isUrlMatchingRule(nextParsed.url, rule)) {
         continue;
@@ -441,7 +459,7 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
     }, api);
   }
 
-  async function handleTabRemoved(tabId, removeInfo = {}) {
+  async function handleTabRemoved(tabId) {
     await ensureReady();
     const closedRecord = await mutateTrackingState((state) => {
       const key = String(tabId);
@@ -468,9 +486,8 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
       return;
     }
 
-    const isWindowClosing = Boolean(removeInfo?.isWindowClosing);
-
     for (const rule of matchingRules) {
+      if (closedRecord.ruleRevisions?.[rule.id] !== getRuleRevision(rule)) continue;
       const otherTabOpen = await hasOpenMatchingTab(rule, tabId);
       if (otherTabOpen) {
         continue;
@@ -479,12 +496,6 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
       if (settings.modeCloseLastTab) {
         await scheduleRuleCleanup(rule, {
           trigger: TRIGGER_REASONS.TAB_CLOSE,
-          extraOrigins: closedRecord.origin ? [closedRecord.origin] : [],
-          persistTask: true
-        });
-      } else if (isWindowClosing && settings.modeBrowserClose) {
-        await scheduleRuleCleanup(rule, {
-          trigger: TRIGGER_REASONS.BROWSER_CLOSE,
           extraOrigins: closedRecord.origin ? [closedRecord.origin] : [],
           persistTask: true
         });
@@ -497,7 +508,7 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
     const [settings, rules, remainingWindows] = await Promise.all([
       getSettings(api),
       getRules(api),
-      api.windows.getAll().catch(() => [])
+      api.windows.getAll().catch(() => null)
     ]);
 
     if (!settings.globalEnabled || !settings.modeBrowserClose) {
@@ -505,13 +516,13 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
     }
 
     // When the last Chrome window closes, immediately flush all session-dirty enabled rules
-    if (remainingWindows.length === 0) {
+    if (remainingWindows?.length === 0) {
       const rulesById = new Map(rules.map((r) => [r.id, r]));
-      const dirtyIds = await mutateTrackingState((state) => Object.keys(state.sessionDirty || {}), api);
+      const dirtyRules = await mutateTrackingState((state) => Object.entries(state.sessionDirty || {}), api);
 
-      for (const ruleId of dirtyIds) {
+      for (const [ruleId, dirty] of dirtyRules) {
         const rule = rulesById.get(ruleId);
-        if (rule && rule.enabled) {
+        if (rule?.enabled && dirty?.revision === getRuleRevision(rule)) {
           await scheduleRuleCleanup(rule, {
             trigger: TRIGGER_REASONS.BROWSER_CLOSE,
             persistTask: true
@@ -559,7 +570,8 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
       }
       const extraOrigins = message.extraOrigin ? [message.extraOrigin] : [];
       const result = await scheduleRuleCleanup(rule, {
-        trigger: message.trigger || TRIGGER_REASONS.MANUAL_RULE,
+        trigger: message.trigger === TRIGGER_REASONS.MANUAL_CURRENT
+          ? TRIGGER_REASONS.MANUAL_CURRENT : TRIGGER_REASONS.MANUAL_RULE,
         extraOrigins,
         persistTask: true,
         persistRuleMetadata: true
@@ -571,6 +583,9 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
       const norm = normalizeDomainInput(message.domain || '');
       if (!norm.valid) {
         return { ok: false, errorCode: norm.errorCode };
+      }
+      if (!isRuleScopeAllowed(norm.domain, Boolean(message.includeSubdomains))) {
+        return { ok: false, errorCode: 'PUBLIC_SUFFIX_SUBDOMAINS' };
       }
       const cleanHistory = Boolean(message.cleanHistory);
       const cleanCache = Boolean(message.cleanCache);
@@ -587,7 +602,7 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
       };
       const extraOrigins = message.origin ? [message.origin] : [];
       const result = await scheduleRuleCleanup(adhocRule, {
-        trigger: message.trigger || TRIGGER_REASONS.MANUAL_CURRENT,
+        trigger: TRIGGER_REASONS.MANUAL_CURRENT,
         extraOrigins,
         persistTask: false,
         persistRuleMetadata: false
@@ -605,6 +620,7 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
       let totalDeletedHistory = 0;
       let successCount = 0;
       let partialOrFailedCount = 0;
+      let skippedCount = 0;
 
       for (const rule of enabledRules) {
         const res = await scheduleRuleCleanup(rule, {
@@ -613,8 +629,10 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
           persistRuleMetadata: true
         });
         totalDeletedHistory += res.deletedHistoryCount || 0;
-        if (res.status === TASK_STATUS.SUCCESS || res.status === TASK_STATUS.SKIPPED) {
+        if (res.status === TASK_STATUS.SUCCESS) {
           successCount += 1;
+        } else if (res.status === TASK_STATUS.SKIPPED) {
+          skippedCount += 1;
         } else {
           partialOrFailedCount += 1;
         }
@@ -626,6 +644,7 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
           totalRules: enabledRules.length,
           successCount,
           partialOrFailedCount,
+          skippedCount,
           totalDeletedHistory
         }
       };
@@ -668,7 +687,7 @@ export function createCoordinator({ customChrome, cleanerOptions = {} } = {}) {
     api.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       handleMessage(message)
         .then((res) => sendResponse(res))
-        .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+        .catch(() => sendResponse({ ok: false, errorCode: 'CLEANUP_FAILED' }));
       return true;
     });
   }

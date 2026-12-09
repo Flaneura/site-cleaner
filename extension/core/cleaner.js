@@ -6,12 +6,14 @@ import {
 import {
   isHostnameMatchingRule,
   isValidRuleHostname,
+  isRuleScopeAllowed,
   normalizeDomainInput,
   parseHttpUrl,
   validateOriginForRule
 } from './domain.js';
 import {
   getObservedOriginsForRule,
+  getRuleRevision,
   markRuleCleaned,
   pruneObservedOriginsForRule,
   recordCleanupResult
@@ -30,6 +32,9 @@ export function assertSafeRule(rule) {
   const norm = normalizeDomainInput(rule.domain);
   if (!norm.valid || norm.domain !== rule.domain || !isValidRuleHostname(rule.domain)) {
     return { ok: false, reason: 'Malformed or non-canonical rule domain' };
+  }
+  if (!isRuleScopeAllowed(rule.domain, rule.includeSubdomains)) {
+    return { ok: false, reason: 'Public suffix cannot include subdomains' };
   }
   return { ok: true };
 }
@@ -119,11 +124,12 @@ export async function scanMatchingHistoryForRule(
   };
 }
 
-async function deleteUrlsInBatches(urls, api) {
+async function deleteUrlsInBatches(urls, api, canContinue) {
   let deletedCount = 0;
   const errors = [];
 
   for (let i = 0; i < urls.length; i += DELETE_CONCURRENCY) {
+    if (canContinue && !(await canContinue())) return { deletedCount, errors, cancelled: true };
     const slice = urls.slice(i, i + DELETE_CONCURRENCY);
     const settled = await Promise.allSettled(
       slice.map((url) => api.history.deleteUrl({ url }))
@@ -148,6 +154,7 @@ export async function cleanHistoryForRule(
   rule,
   {
     prefetchedUrls = null,
+    canContinue,
     customChrome,
     batchSize = LIMITS.HISTORY_SEARCH_BATCH_SIZE,
     maxPages = LIMITS.MAX_HISTORY_PAGES
@@ -174,12 +181,18 @@ export async function cleanHistoryForRule(
       discoveredOrigins = scan.discoveredOrigins;
     }
 
-    const firstPass = await deleteUrlsInBatches(urlsToDelete, api);
+    // Re-validate pre-fetched candidates at the deletion boundary as well.
+    urlsToDelete = urlsToDelete.filter((url) => {
+      const parsed = parseHttpUrl(url);
+      return parsed && isHostnameMatchingRule(parsed.hostname, rule);
+    });
+    const firstPass = await deleteUrlsInBatches(urlsToDelete, api, canContinue);
     let totalDeleted = firstPass.deletedCount;
     const allErrors = [...firstPass.errors];
+    let cancelled = Boolean(firstPass.cancelled);
 
     // Verification pass in case >batchSize entries shared an identical millisecond timestamp
-    if (urlsToDelete.length >= batchSize && firstPass.errors.length === 0) {
+    if (!cancelled && urlsToDelete.length >= batchSize && firstPass.errors.length === 0) {
       const verifyScan = await scanMatchingHistoryForRule(rule, {
         customChrome: api,
         batchSize,
@@ -191,14 +204,16 @@ export async function cleanHistoryForRule(
         }
       }
       if (verifyScan.matchedUrls.length > 0) {
-        const secondPass = await deleteUrlsInBatches(verifyScan.matchedUrls, api);
+        const secondPass = await deleteUrlsInBatches(verifyScan.matchedUrls, api, canContinue);
+        cancelled = Boolean(secondPass.cancelled);
         totalDeleted += secondPass.deletedCount;
         allErrors.push(...secondPass.errors);
       }
     }
 
     return {
-      ok: allErrors.length === 0,
+      ok: !cancelled && allErrors.length === 0,
+      cancelled,
       deletedCount: totalDeleted,
       discoveredOrigins,
       errorMessage: allErrors.length > 0 ? allErrors[0] : null
@@ -224,7 +239,7 @@ export async function cleanHistoryForRule(
 export async function cleanHttpCacheForRule(
   rule,
   candidateOrigins = [],
-  { customChrome } = {}
+  { customChrome, canContinue } = {}
 ) {
   const api = customChrome || globalThis.chrome;
   const safety = assertSafeRule(rule);
@@ -290,6 +305,9 @@ export async function cleanHttpCacheForRule(
   }
 
   try {
+    if (canContinue && !(await canContinue())) {
+      return { ok: false, cancelled: true, cacheStatus: CACHE_STATUS.SKIPPED_DISABLED, cleanedOrigins: [], errorMessage: null };
+    }
     await api.browsingData.remove(removalOptions, dataToRemove);
     return {
       ok: true,
@@ -337,6 +355,7 @@ export async function executeRuleCleanup(
     trigger,
     extraOrigins = [],
     getLateArrivalState = null,
+    canContinue,
     persistRuleMetadata = true,
     customChrome,
     batchSize = LIMITS.HISTORY_SEARCH_BATCH_SIZE,
@@ -352,7 +371,7 @@ export async function executeRuleCleanup(
       deletedHistoryCount: 0,
       cacheStatus: CACHE_STATUS.FAILED,
       status: TASK_STATUS.FAILED,
-      errorMessage: `Fail-closed: ${safety.reason}`
+      errorCode: 'UNSAFE_RULE'
     }, api);
     return failedLog;
   }
@@ -368,6 +387,11 @@ export async function executeRuleCleanup(
     }, api);
     return skippedLog;
   }
+
+  function cancelled(deletedHistoryCount = 0, cacheStatus = CACHE_STATUS.SKIPPED_DISABLED) {
+    return { status: TASK_STATUS.SKIPPED, cacheStatus, deletedHistoryCount, errorCode: 'RULE_CHANGED' };
+  }
+  if (canContinue && !(await canContinue())) return cancelled();
 
   let scanResult = { matchedUrls: [], discoveredOrigins: [] };
   let historyScanError = null;
@@ -406,22 +430,21 @@ export async function executeRuleCleanup(
   // Step 1: History cleanup
   let historyOk = true;
   let deletedHistoryCount = 0;
-  let historyError = null;
 
   if (rule.cleanHistory) {
     if (historyScanError) {
       historyOk = false;
-      historyError = historyScanError;
     } else {
       const histRes = await cleanHistoryForRule(rule, {
         prefetchedUrls: scanResult.matchedUrls,
+        canContinue,
         customChrome: api,
         batchSize,
         maxPages
       });
+      if (histRes.cancelled) return cancelled(histRes.deletedCount);
       historyOk = histRes.ok;
       deletedHistoryCount = histRes.deletedCount;
-      historyError = histRes.errorMessage;
       for (const origin of histRes.discoveredOrigins) {
         if (!candidateOrigins.includes(origin)) {
           candidateOrigins.push(origin);
@@ -431,7 +454,8 @@ export async function executeRuleCleanup(
   }
 
   // Step 2: HTTP Cache cleanup
-  let cacheRes = await cleanHttpCacheForRule(rule, candidateOrigins, { customChrome: api });
+  let cacheRes = await cleanHttpCacheForRule(rule, candidateOrigins, { customChrome: api, canContinue });
+  if (cacheRes.cancelled) return cancelled(deletedHistoryCount);
 
   // Step 2b: If a concurrent trigger arrived mid-flight while Steps 1-2 were executing,
   // sweep any newly committed history entries or late origins within this same run & single log entry.
@@ -441,14 +465,15 @@ export async function executeRuleCleanup(
       const lateOrigins = Array.isArray(lateState.allExtraOrigins) ? lateState.allExtraOrigins : [];
       if (rule.cleanHistory && historyOk) {
         const lateHistRes = await cleanHistoryForRule(rule, {
+          canContinue,
           customChrome: api,
           batchSize: Math.min(batchSize, LIMITS.ORIGIN_DISCOVERY_BATCH_SIZE),
           maxPages: 2
         });
         deletedHistoryCount += lateHistRes.deletedCount;
+        if (lateHistRes.cancelled) return cancelled(deletedHistoryCount, cacheRes.cacheStatus);
         if (!lateHistRes.ok) {
           historyOk = false;
-          historyError = historyError || lateHistRes.errorMessage;
         }
         for (const origin of lateHistRes.discoveredOrigins) {
           if (!lateOrigins.includes(origin)) lateOrigins.push(origin);
@@ -459,7 +484,8 @@ export async function executeRuleCleanup(
         const alreadyCleaned = new Set(cacheRes.cleanedOrigins);
         const uncleanedLateOrigins = lateOrigins.filter((o) => !alreadyCleaned.has(o));
         if (uncleanedLateOrigins.length > 0) {
-          const lateCacheRes = await cleanHttpCacheForRule(rule, uncleanedLateOrigins, { customChrome: api });
+          const lateCacheRes = await cleanHttpCacheForRule(rule, uncleanedLateOrigins, { customChrome: api, canContinue });
+          if (lateCacheRes.cancelled) return cancelled(deletedHistoryCount, cacheRes.cacheStatus);
           if (lateCacheRes.ok && lateCacheRes.cleanedOrigins.length > 0) {
             cacheRes = {
               ok: cacheRes.ok,
@@ -480,6 +506,7 @@ export async function executeRuleCleanup(
     }
   }
 
+  if (canContinue && !(await canContinue())) return cancelled(deletedHistoryCount, cacheRes.cacheStatus);
   if (cacheRes.ok && cacheRes.cleanedOrigins.length > 0 && rule.id && persistRuleMetadata) {
     // Keep origins that are still open in active tabs; prune closed cleaned origins
     await pruneObservedOriginsForRule(rule.id, cacheRes.cleanedOrigins, openTabOrigins, api);
@@ -487,7 +514,9 @@ export async function executeRuleCleanup(
 
   // Compute overall status accurately
   const enabledStepsCount = (rule.cleanHistory ? 1 : 0) + (rule.cleanCache ? 1 : 0);
-  const succeededStepsCount = (rule.cleanHistory && historyOk ? 1 : 0) + (rule.cleanCache && cacheRes.ok ? 1 : 0);
+  const succeededStepsCount = (rule.cleanHistory && historyOk ? 1 : 0)
+    + (rule.cleanCache && cacheRes.ok && cacheRes.cacheStatus === CACHE_STATUS.CLEANED ? 1 : 0);
+  const hasFailure = (rule.cleanHistory && !historyOk) || (rule.cleanCache && !cacheRes.ok);
 
   let overallStatus;
   if (succeededStepsCount === enabledStepsCount) {
@@ -495,14 +524,15 @@ export async function executeRuleCleanup(
   } else if (succeededStepsCount > 0) {
     overallStatus = TASK_STATUS.PARTIAL;
   } else {
-    overallStatus = TASK_STATUS.FAILED;
+    overallStatus = hasFailure ? TASK_STATUS.FAILED : TASK_STATUS.SKIPPED;
   }
 
-  const combinedErrors = [historyError, cacheRes.errorMessage].filter(Boolean).join('; ') || null;
+  const errorCode = !historyOk && !cacheRes.ok ? 'HISTORY_AND_CACHE_FAILED'
+    : !historyOk ? 'HISTORY_FAILED' : !cacheRes.ok ? 'CACHE_FAILED' : null;
   const finishedAt = Date.now();
 
-  if (rule.id && persistRuleMetadata) {
-    await markRuleCleaned(rule.id, overallStatus, finishedAt, api);
+  if (rule.id && persistRuleMetadata && overallStatus !== TASK_STATUS.SKIPPED) {
+    await markRuleCleaned(rule.id, overallStatus, finishedAt, api, getRuleRevision(rule));
   }
 
   const logEntry = await recordCleanupResult({
@@ -512,7 +542,7 @@ export async function executeRuleCleanup(
     deletedHistoryCount,
     cacheStatus: cacheRes.cacheStatus,
     status: overallStatus,
-    errorMessage: combinedErrors
+    errorCode
   }, api);
 
   return {

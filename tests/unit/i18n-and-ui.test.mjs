@@ -43,17 +43,17 @@ test('formatSingleCleanupOutcome & formatBatchCleanupOutcome accurately report s
 
   const partialOut = formatSingleCleanupOutcome({
     ok: true,
-    result: { status: 'partial', deletedHistoryCount: 3, cacheStatus: 'failed', errorMessage: 'Cache busy' }
+    result: { status: 'partial', deletedHistoryCount: 3, cacheStatus: 'failed', errorCode: 'CACHE_FAILED' }
   }, t);
   assert.equal(partialOut.isError, true);
-  assert.ok(partialOut.message.includes('Cache busy'));
+  assert.ok(partialOut.message.includes(t('err_CACHE_FAILED')));
 
   const failedResultOut = formatSingleCleanupOutcome({
     ok: true,
-    result: { status: 'failed', deletedHistoryCount: 0, cacheStatus: 'failed', errorMessage: 'Permission error' }
+    result: { status: 'failed', deletedHistoryCount: 0, cacheStatus: 'failed', errorCode: 'HISTORY_FAILED' }
   }, t);
   assert.equal(failedResultOut.isError, true);
-  assert.ok(failedResultOut.message.includes('Permission error'));
+  assert.ok(failedResultOut.message.includes(t('err_HISTORY_FAILED')));
 
   const errCodeOut = formatSingleCleanupOutcome({
     ok: false,
@@ -83,4 +83,17 @@ test('formatSingleCleanupOutcome & formatBatchCleanupOutcome accurately report s
   }, t);
   assert.equal(batchAllFailed.isError, true);
   assert.ok(batchAllFailed.message.includes('2'));
+});
+
+test('single and batch outcomes report skipped rules without claiming successful cleanup', () => {
+  const t = createTranslator('zh');
+  const single = formatSingleCleanupOutcome({
+    ok: true, result: { status: 'skipped', cacheStatus: 'skipped_no_origins' }
+  }, t);
+  assert.ok(single.message.includes(t('cache_skipped_no_origins')));
+  assert.match(single.message, /未清理/);
+  const batch = formatBatchCleanupOutcome({
+    ok: true, summary: { totalRules: 2, successCount: 1, skippedCount: 1, partialOrFailedCount: 0 }
+  }, t);
+  assert.match(batch.message, /未执行.*1\/2/);
 });

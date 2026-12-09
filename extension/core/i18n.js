@@ -37,6 +37,15 @@ export const MESSAGES = {
     toastCleanSuccess: '清理完成（历史 {count} 条）',
     toastCleanPartial: '部分完成：{detail}',
     toastCleanFailed: '清理失败：{detail}',
+    toastCleanSkipped: '未清理：{detail}',
+    toastBatchSkipped: '未执行的规则：{skipped}/{total}',
+    err_PUBLIC_SUFFIX_SUBDOMAINS: '公共后缀不能开启子域名清理，请填写具体网站',
+    err_RULE_CHANGED: '规则已更改或清理已暂停',
+    err_UNSAFE_RULE: '清理范围不安全，已阻止',
+    err_HISTORY_FAILED: '浏览历史清理失败',
+    err_CACHE_FAILED: 'HTTP 缓存清理失败',
+    err_HISTORY_AND_CACHE_FAILED: '历史和缓存清理均失败',
+    err_CLEANUP_FAILED: '清理未能完成',
     toastCleanAllPartial: '批量清理部分完成：成功 {success}/{total} 条（删除历史 {count} 条）',
     toastCleanAllFailed: '批量清理失败：共 {total} 条规则未能成功完成',
     // Settings page
@@ -171,6 +180,15 @@ export const MESSAGES = {
     toastCleanSuccess: 'Cleaned ({count} history URLs removed)',
     toastCleanPartial: 'Partially completed: {detail}',
     toastCleanFailed: 'Cleanup failed: {detail}',
+    toastCleanSkipped: 'Not cleaned: {detail}',
+    toastBatchSkipped: 'Rules skipped: {skipped}/{total}',
+    err_PUBLIC_SUFFIX_SUBDOMAINS: 'Subdomain cleanup is not allowed on a public suffix; enter a specific site',
+    err_RULE_CHANGED: 'The rule changed or cleanup was paused',
+    err_UNSAFE_RULE: 'An unsafe cleanup scope was blocked',
+    err_HISTORY_FAILED: 'History cleanup failed',
+    err_CACHE_FAILED: 'HTTP cache cleanup failed',
+    err_HISTORY_AND_CACHE_FAILED: 'Both history and cache cleanup failed',
+    err_CLEANUP_FAILED: 'Cleanup could not be completed',
     toastCleanAllPartial: 'Batch cleanup partial: {success}/{total} succeeded ({count} history URLs removed)',
     toastCleanAllFailed: 'Batch cleanup failed ({total} rules failed)',
     // Settings page
@@ -336,21 +354,27 @@ export function formatSingleCleanupOutcome(response, t) {
   }
 
   const res = response.result || {};
-  if (res.status === 'success' || res.status === 'skipped') {
+  const fixedError = res.errorCode ? t(`err_${res.errorCode}`) : null;
+  if (res.status === 'skipped') {
+    const detail = fixedError || (res.cacheStatus === 'skipped_no_origins'
+      ? t('cache_skipped_no_origins') : t('status_skipped'));
+    return { message: t('toastCleanSkipped', { detail }), isError: false };
+  }
+  if (res.status === 'success') {
     return {
       message: t('toastCleanSuccess', { count: res.deletedHistoryCount ?? 0 }),
       isError: false
     };
   }
   if (res.status === 'partial') {
-    const detail = res.errorMessage || (res.cacheStatus ? t(`cache_${res.cacheStatus}`) : t('status_partial'));
+    const detail = fixedError || (res.cacheStatus ? t(`cache_${res.cacheStatus}`) : t('status_partial'));
     return {
       message: t('toastCleanPartial', { detail }),
       isError: true
     };
   }
   return {
-    message: t('toastCleanFailed', { detail: res.errorMessage || t('status_failed') }),
+    message: t('toastCleanFailed', { detail: fixedError || t('status_failed') }),
     isError: true
   };
 }
@@ -375,6 +399,13 @@ export function formatBatchCleanupOutcome(response, t) {
   const totalRules = summary.totalRules ?? 0;
   const totalDeletedHistory = summary.totalDeletedHistory ?? 0;
 
+  const skippedCount = summary.skippedCount ?? 0;
+  if (partialOrFailedCount === 0 && skippedCount > 0) {
+    return {
+      message: t('toastBatchSkipped', { skipped: skippedCount, total: totalRules }),
+      isError: false
+    };
+  }
   if (partialOrFailedCount === 0) {
     return {
       message: t('toastCleanSuccess', { count: totalDeletedHistory }),

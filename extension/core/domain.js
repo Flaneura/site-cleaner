@@ -1,3 +1,5 @@
+import { isPublicSuffix } from './public-suffix.js';
+
 /**
  * Strict domain normalization, hostname matching, and origin validation.
  * Security constraint: NEVER use substring/includes matching. Fail-closed on malformed inputs.
@@ -220,6 +222,10 @@ export function parseHttpUrl(urlStr) {
   };
 }
 
+export function isRuleScopeAllowed(domain, includeSubdomains) {
+  return !includeSubdomains || !isPublicSuffix(domain);
+}
+
 /**
  * Strictly checks whether a target hostname matches a site rule.
  * Never uses substring includes(). Handles exact match and subdomain match safely.
@@ -238,7 +244,7 @@ export function isHostnameMatchingRule(targetHostname, rule) {
   }
 
   const ruleDomain = rule.domain.toLowerCase();
-  if (!isValidRuleHostname(ruleDomain)) {
+  if (!isValidRuleHostname(ruleDomain) || !isRuleScopeAllowed(ruleDomain, rule.includeSubdomains)) {
     return false;
   }
 

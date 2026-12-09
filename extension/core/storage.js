@@ -1,5 +1,8 @@
 import {
   APP_VERSION,
+  CACHE_STATUS,
+  TASK_STATUS,
+  TRIGGER_REASONS,
   DEFAULT_RULE_OPTIONS,
   DEFAULT_SETTINGS,
   LIMITS,
@@ -9,6 +12,7 @@ import {
 import {
   inspectDomainInput,
   isValidRuleHostname,
+  isRuleScopeAllowed,
   normalizeDomainInput,
   validateOriginForRule
 } from './domain.js';
@@ -67,6 +71,29 @@ export function sanitizeSettings(raw) {
   return base;
 }
 
+// Never reuse a pending task after the rule it was created for was changed.
+export function getRuleRevision(rule) {
+  return JSON.stringify([
+    rule.scopeRevision ?? null, rule.domain, Boolean(rule.enabled),
+    Boolean(rule.includeSubdomains), Boolean(rule.cleanHistory), Boolean(rule.cleanCache)
+  ]);
+}
+
+function scopeChanged(before, after) {
+  return getRuleRevision(before) !== getRuleRevision(after);
+}
+
+async function discardRuleTracking(local, updates, ids) {
+  if (ids.size === 0) return;
+  const keys = [STORAGE_KEYS.OBSERVED_ORIGINS, STORAGE_KEYS.SESSION_DIRTY, STORAGE_KEYS.PENDING_TASKS];
+  const data = await local.get(keys);
+  for (const key of keys) {
+    const map = { ...data[key] };
+    for (const id of ids) delete map[key === STORAGE_KEYS.PENDING_TASKS ? `task_${id}` : id];
+    updates[key] = map;
+  }
+}
+
 export function sanitizeRuleRecord(raw) {
   if (!raw || typeof raw !== 'object' || typeof raw.domain !== 'string') {
     return null;
@@ -76,10 +103,13 @@ export function sanitizeRuleRecord(raw) {
     return null;
   }
   const now = Date.now();
+  const includeSubdomains = raw.includeSubdomains === true;
+  const validScope = isRuleScopeAllowed(normalized.domain, includeSubdomains);
   return {
     id: typeof raw.id === 'string' && raw.id ? raw.id : generateId('rule'),
     domain: normalized.domain,
-    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_RULE_OPTIONS.enabled,
+    enabled: validScope && (typeof raw.enabled === 'boolean' ? raw.enabled : DEFAULT_RULE_OPTIONS.enabled),
+    scopeRevision: typeof raw.scopeRevision === 'string' ? raw.scopeRevision : null,
     includeSubdomains: typeof raw.includeSubdomains === 'boolean'
       ? raw.includeSubdomains
       : DEFAULT_RULE_OPTIONS.includeSubdomains,
@@ -108,7 +138,8 @@ export async function updateSettings(patch, customChrome) {
     const data = await local.get(STORAGE_KEYS.SETTINGS);
     const current = sanitizeSettings(data[STORAGE_KEYS.SETTINGS]);
     const updated = sanitizeSettings({ ...current, ...patch });
-    await local.set({ [STORAGE_KEYS.SETTINGS]: updated });
+    await local.set({ [STORAGE_KEYS.SETTINGS]: updated,
+      ...(!updated.loggingEnabled && { [STORAGE_KEYS.LAST_SUMMARY]: null }) });
     return updated;
   }, customChrome);
 }
@@ -133,6 +164,10 @@ export async function addRule(input, customChrome) {
   const inspected = inspectDomainInput(input?.domain ?? '');
   if (!inspected.valid) {
     return { ok: false, errorCode: inspected.errorCode };
+  }
+
+  if (!isRuleScopeAllowed(inspected.domain, input?.includeSubdomains === true)) {
+    return { ok: false, errorCode: 'PUBLIC_SUFFIX_SUBDOMAINS' };
   }
 
   return withStorageLock(async () => {
@@ -250,20 +285,19 @@ export async function updateRule(ruleId, patch, customChrome) {
       updatedAt: Date.now()
     };
 
+    if (!isRuleScopeAllowed(updatedRule.domain, updatedRule.includeSubdomains)) {
+      return { ok: false, errorCode: 'PUBLIC_SUFFIX_SUBDOMAINS' };
+    }
+    const changed = scopeChanged(current, updatedRule);
+    if (changed) {
+      updatedRule.scopeRevision = generateId('scope');
+      updatedRule.lastCleanedAt = null;
+      updatedRule.lastCleanStatus = null;
+    }
+
     rules[idx] = updatedRule;
     const updates = { [STORAGE_KEYS.RULES]: rules };
-
-    // Re-filter observed origins if domain or includeSubdomains changed
-    if (nextDomain !== current.domain || updatedRule.includeSubdomains !== current.includeSubdomains) {
-      const obsData = await local.get(STORAGE_KEYS.OBSERVED_ORIGINS);
-      const obsMap = (obsData[STORAGE_KEYS.OBSERVED_ORIGINS] && typeof obsData[STORAGE_KEYS.OBSERVED_ORIGINS] === 'object')
-        ? { ...obsData[STORAGE_KEYS.OBSERVED_ORIGINS] }
-        : {};
-      if (Array.isArray(obsMap[ruleId])) {
-        obsMap[ruleId] = obsMap[ruleId].filter((origin) => validateOriginForRule(origin, updatedRule));
-        updates[STORAGE_KEYS.OBSERVED_ORIGINS] = obsMap;
-      }
-    }
+    if (changed) await discardRuleTracking(local, updates, new Set([ruleId]));
 
     await local.set(updates);
     return { ok: true, rule: updatedRule };
@@ -308,12 +342,12 @@ export async function deleteRule(ruleId, customChrome) {
   }, customChrome);
 }
 
-export async function markRuleCleaned(ruleId, status, timestamp = Date.now(), customChrome) {
+export async function markRuleCleaned(ruleId, status, timestamp = Date.now(), customChrome, expectedRevision) {
   return withStorageLock(async () => {
     const local = getLocalArea(customChrome);
     const rules = await getRules(customChrome);
     const idx = rules.findIndex((r) => r.id === ruleId);
-    if (idx === -1) return null;
+    if (idx === -1 || (expectedRevision && getRuleRevision(rules[idx]) !== expectedRevision)) return null;
     rules[idx] = {
       ...rules[idx],
       lastCleanedAt: timestamp,
@@ -385,23 +419,44 @@ export async function pruneObservedOriginsForRule(ruleId, originsToRemove, origi
  * Privacy guarantee: strips everything except allowed metadata fields.
  * Never stores full URL, query string, or page title.
  */
+const CLEANUP_ERROR_CODES = new Set([
+  'RULE_CHANGED', 'UNSAFE_RULE', 'HISTORY_FAILED', 'CACHE_FAILED', 'HISTORY_AND_CACHE_FAILED', 'CLEANUP_FAILED'
+]);
+
 export function sanitizeLogEntry(raw) {
   const normalized = normalizeDomainInput(raw?.domain ?? '');
-  const safeDomain = normalized.valid ? normalized.domain : 'unknown';
   return {
-    id: typeof raw?.id === 'string' && raw.id ? raw.id : generateId('log'),
-    timestamp: typeof raw?.timestamp === 'number' ? raw.timestamp : Date.now(),
-    domain: safeDomain,
-    trigger: typeof raw?.trigger === 'string' ? raw.trigger : 'unknown',
-    deletedHistoryCount: typeof raw?.deletedHistoryCount === 'number' && raw.deletedHistoryCount >= 0
+    id: typeof raw?.id === 'string' && /^log_[a-z0-9_-]+$/i.test(raw.id) ? raw.id : generateId('log'),
+    timestamp: Number.isFinite(raw?.timestamp) ? raw.timestamp : Date.now(),
+    domain: normalized.valid ? normalized.domain : 'unknown',
+    trigger: Object.values(TRIGGER_REASONS).includes(raw?.trigger) ? raw.trigger : 'unknown',
+    deletedHistoryCount: Number.isFinite(raw?.deletedHistoryCount) && raw.deletedHistoryCount >= 0
       ? Math.floor(raw.deletedHistoryCount)
       : 0,
-    cacheStatus: typeof raw?.cacheStatus === 'string' ? raw.cacheStatus : 'skipped_disabled',
-    status: typeof raw?.status === 'string' ? raw.status : 'failed',
-    errorMessage: typeof raw?.errorMessage === 'string' && raw.errorMessage
-      ? raw.errorMessage.slice(0, 200)
-      : null
+    cacheStatus: Object.values(CACHE_STATUS).includes(raw?.cacheStatus) ? raw.cacheStatus : CACHE_STATUS.FAILED,
+    status: Object.values(TASK_STATUS).includes(raw?.status) ? raw.status : TASK_STATUS.FAILED,
+    errorCode: CLEANUP_ERROR_CODES.has(raw?.errorCode) ? raw.errorCode
+      : (raw?.errorMessage ? 'CLEANUP_FAILED' : null)
   };
+}
+
+// Remove legacy error text from disk when upgrading existing profiles.
+export async function migrateCleanupLogs(customChrome) {
+  return withStorageLock(async () => {
+    const local = getLocalArea(customChrome);
+    const data = await local.get([STORAGE_KEYS.SETTINGS, STORAGE_KEYS.LOGS, STORAGE_KEYS.LAST_SUMMARY]);
+    const log = data[STORAGE_KEYS.LOGS];
+    const last = data[STORAGE_KEYS.LAST_SUMMARY];
+    const enabled = sanitizeSettings(data[STORAGE_KEYS.SETTINGS]).loggingEnabled;
+    const updates = {};
+    if (Array.isArray(log) && log.some((entry) => !entry || !Object.hasOwn(entry, 'errorCode'))) {
+      updates[STORAGE_KEYS.LOGS] = log.slice(0, LIMITS.MAX_LOG_ENTRIES).map(sanitizeLogEntry);
+    }
+    if (last && (!enabled || !Object.hasOwn(last, 'errorCode'))) {
+      updates[STORAGE_KEYS.LAST_SUMMARY] = enabled ? sanitizeLogEntry(last) : null;
+    }
+    if (Object.keys(updates).length) await local.set(updates);
+  }, customChrome);
 }
 
 export async function recordCleanupResult(rawEntry, customChrome) {
@@ -410,38 +465,34 @@ export async function recordCleanupResult(rawEntry, customChrome) {
     const local = getLocalArea(customChrome);
     const data = await local.get([STORAGE_KEYS.SETTINGS, STORAGE_KEYS.LOGS]);
     const settings = sanitizeSettings(data[STORAGE_KEYS.SETTINGS]);
-    const updates = {
-      [STORAGE_KEYS.LAST_SUMMARY]: safeEntry
-    };
-
     if (settings.loggingEnabled) {
-      const existingLogs = Array.isArray(data[STORAGE_KEYS.LOGS]) ? data[STORAGE_KEYS.LOGS] : [];
-      const nextLogs = [safeEntry, ...existingLogs].slice(0, LIMITS.MAX_LOG_ENTRIES);
-      updates[STORAGE_KEYS.LOGS] = nextLogs;
+      const logs = data[STORAGE_KEYS.LOGS];
+      const retained = Array.isArray(logs) ? logs.slice(0, LIMITS.MAX_LOG_ENTRIES - 1).map(sanitizeLogEntry) : [];
+      await local.set({
+        [STORAGE_KEYS.LOGS]: [safeEntry, ...retained],
+        [STORAGE_KEYS.LAST_SUMMARY]: safeEntry
+      });
     }
-
-    await local.set(updates);
     return safeEntry;
   }, customChrome);
 }
 
 export async function getLogs(customChrome) {
-  const local = getLocalArea(customChrome);
-  const data = await local.get(STORAGE_KEYS.LOGS);
-  return Array.isArray(data[STORAGE_KEYS.LOGS]) ? data[STORAGE_KEYS.LOGS] : [];
+  const data = await getLocalArea(customChrome).get(STORAGE_KEYS.LOGS);
+  const logs = data[STORAGE_KEYS.LOGS];
+  return Array.isArray(logs) ? logs.slice(0, LIMITS.MAX_LOG_ENTRIES).map(sanitizeLogEntry) : [];
 }
 
 export async function clearLogs(customChrome) {
   return withStorageLock(async () => {
-    const local = getLocalArea(customChrome);
-    await local.set({ [STORAGE_KEYS.LOGS]: [] });
+    await getLocalArea(customChrome).set({ [STORAGE_KEYS.LOGS]: [], [STORAGE_KEYS.LAST_SUMMARY]: null });
   }, customChrome);
 }
 
 export async function getLastSummary(customChrome) {
-  const local = getLocalArea(customChrome);
-  const data = await local.get(STORAGE_KEYS.LAST_SUMMARY);
-  return data[STORAGE_KEYS.LAST_SUMMARY] || null;
+  const data = await getLocalArea(customChrome).get([STORAGE_KEYS.SETTINGS, STORAGE_KEYS.LAST_SUMMARY]);
+  const last = data[STORAGE_KEYS.LAST_SUMMARY];
+  return last && sanitizeSettings(data[STORAGE_KEYS.SETTINGS]).loggingEnabled ? sanitizeLogEntry(last) : null;
 }
 
 export async function getTabStateMap(customChrome) {
@@ -565,6 +616,9 @@ export async function importConfiguration(payload, { mode = 'merge' } = {}, cust
     if (!norm.valid || !isValidRuleHostname(norm.domain)) {
       return { ok: false, errorCode: 'INVALID_RULE_IN_IMPORT', invalidDomain: String(item.domain).slice(0, 80) };
     }
+    if (!isRuleScopeAllowed(norm.domain, item.includeSubdomains === true)) {
+      return { ok: false, errorCode: 'PUBLIC_SUFFIX_SUBDOMAINS', invalidDomain: norm.domain };
+    }
     if (seenInImport.has(norm.domain)) {
       continue;
     }
@@ -592,8 +646,10 @@ export async function importConfiguration(payload, { mode = 'merge' } = {}, cust
     let nextRules = [];
     let addedCount = 0;
     let updatedCount = 0;
+    const changedIds = new Set();
 
     if (mode === 'replace') {
+      for (const rule of existingRules) changedIds.add(rule.id);
       nextRules = validatedImportedRules.map((r) => sanitizeRuleRecord({
         ...r,
         id: generateId('rule'),
@@ -606,14 +662,21 @@ export async function importConfiguration(payload, { mode = 'merge' } = {}, cust
       for (const imp of validatedImportedRules) {
         const prev = byDomain.get(imp.domain);
         if (prev) {
-          byDomain.set(imp.domain, {
+          const updated = {
             ...prev,
             enabled: imp.enabled,
             includeSubdomains: imp.includeSubdomains,
             cleanHistory: imp.cleanHistory,
             cleanCache: imp.cleanCache,
             updatedAt: now
-          });
+          };
+          if (scopeChanged(prev, updated)) {
+            changedIds.add(prev.id);
+            updated.scopeRevision = generateId('scope');
+            updated.lastCleanedAt = null;
+            updated.lastCleanStatus = null;
+          }
+          byDomain.set(imp.domain, updated);
           updatedCount += 1;
         } else {
           byDomain.set(imp.domain, sanitizeRuleRecord({
@@ -632,11 +695,13 @@ export async function importConfiguration(payload, { mode = 'merge' } = {}, cust
       [STORAGE_KEYS.RULES]: nextRules
     };
 
+    await discardRuleTracking(local, updates, changedIds);
     if (payload.settings && typeof payload.settings === 'object') {
       updates[STORAGE_KEYS.SETTINGS] = sanitizeSettings({
         ...currentSettings,
         ...payload.settings
       });
+      if (!updates[STORAGE_KEYS.SETTINGS].loggingEnabled) updates[STORAGE_KEYS.LAST_SUMMARY] = null;
     }
 
     await local.set(updates);

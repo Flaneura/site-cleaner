@@ -243,3 +243,16 @@ test('IPv6 loopback & literals normalize canonically, never match subdomains, an
     ['http://localhost:3000', 'https://localhost:3000']
   );
 });
+
+test('public suffix safety covers public and private entries and permits concrete hosts', async () => {
+  const api = createMockChrome();
+  for (const domain of ['co.uk', 'github.io', 'example.ck']) {
+    assert.equal((await addRule({ domain, includeSubdomains: true }, api)).errorCode, 'PUBLIC_SUFFIX_SUBDOMAINS');
+    assert.equal((await importConfiguration({ rules: [{ domain, includeSubdomains: true }] }, {}, api)).ok, false);
+  }
+  const exact = await addRule({ domain: 'github.io' }, api);
+  assert.equal(exact.ok, true);
+  assert.equal((await updateRule(exact.rule.id, { includeSubdomains: true }, api)).ok, false);
+  assert.equal((await addRule({ domain: 'project.github.io', includeSubdomains: true }, api)).ok, true);
+  assert.equal((await addRule({ domain: 'www.ck', includeSubdomains: true }, api)).ok, true);
+});

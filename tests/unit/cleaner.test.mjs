@@ -137,7 +137,7 @@ test('fail-closed: never calls browsingData.remove when origins list is empty, a
     trigger: TRIGGER_REASONS.MANUAL_RULE,
     customChrome: mockChrome
   });
-  assert.equal(emptyRes.status, TASK_STATUS.SUCCESS);
+  assert.equal(emptyRes.status, TASK_STATUS.PARTIAL);
   assert.equal(emptyRes.cacheStatus, CACHE_STATUS.SKIPPED_NO_ORIGINS);
   assert.equal(mockChrome.__test.calls.browsingDataRemove.length, 0);
 
@@ -151,7 +151,8 @@ test('fail-closed: never calls browsingData.remove when origins list is empty, a
   });
   assert.equal(failRes.status, TASK_STATUS.PARTIAL);
   assert.equal(failRes.cacheStatus, CACHE_STATUS.FAILED);
-  assert.ok(failRes.errorMessage.includes('Simulated browsingData.remove error'));
+  assert.equal(failRes.errorCode, 'CACHE_FAILED');
+  assert.equal(failRes.errorMessage, undefined);
   assert.equal(mockChrome.__test.calls.browsingDataRemoveCache.length, 0);
 
   // Case 3: Malformed rule object -> fail-closed before touching any API
@@ -196,4 +197,14 @@ test('cache-only rule (cleanHistory: false) caps origin-discovery history scan i
   // Capped to LIMITS.ORIGIN_DISCOVERY_MAX_PAGES (2 pages), NOT 6 pages!
   assert.equal(mockChrome.__test.calls.historySearch.length, 2);
   assert.equal(mockChrome.__test.getHistory().length, 60);
+});
+
+test('cache-only cleanup without a known origin is skipped, not recorded as completed', async () => {
+  const api = createMockChrome();
+  const { rule } = await addRule({ domain: 'unused.example', cleanHistory: false, cleanCache: true }, api);
+  const result = await executeRuleCleanup(rule, { customChrome: api });
+  assert.equal(result.status, TASK_STATUS.SKIPPED);
+  assert.equal(result.cacheStatus, CACHE_STATUS.SKIPPED_NO_ORIGINS);
+  assert.equal(api.__test.calls.browsingDataRemove.length, 0);
+  assert.equal(api.__test.getLocalRaw().sc_rules[0].lastCleanedAt, null);
 });

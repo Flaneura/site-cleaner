@@ -322,8 +322,8 @@ function renderLogsTable() {
       : (entry.status === 'partial' ? 'pill-partial' : 'pill-failed');
     pill.className = `pill ${pillClass}`;
     pill.textContent = t(`status_${entry.status}`);
-    if (entry.errorMessage) {
-      pill.title = entry.errorMessage;
+    if (entry.errorCode) {
+      pill.title = t(`err_${entry.errorCode}`);
     }
     tdStatus.appendChild(pill);
 

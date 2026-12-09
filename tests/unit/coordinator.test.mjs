@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { TRIGGER_REASONS } from '../../extension/core/constants.js';
 import { createCoordinator } from '../../extension/core/coordinator.js';
-import { addRule, getLogs, updateSettings } from '../../extension/core/storage.js';
+import { addRule, getLastSummary, getLogs, recordCleanupResult, updateRule, updateSettings } from '../../extension/core/storage.js';
 import { createMockChrome } from '../helpers/mock-chrome.mjs';
 
 test('Mode A: cleans only when last matching tab across multiple windows closes, and survives SW idle restart', async () => {
@@ -313,4 +313,52 @@ test('pendingUrl tracking & bounded retry cap prevent lost tab closes and infini
   const swWake4 = createCoordinator({ customChrome: mockChrome });
   await swWake4.ensureReady();
   assert.equal(mockChrome.__test.calls.browsingDataRemove.length, callsBeforeWake4);
+});
+
+test('Mode C waits for the final window instead of a site tab in another closing window', async () => {
+  const url = 'https://close.example/page';
+  const api = createMockChrome({
+    tabs: [{ id: 10, windowId: 1, url }, { id: 20, windowId: 2, url: 'https://keep.example/' }],
+    windows: [{ id: 1 }, { id: 2 }],
+    history: [{ url, lastVisitTime: Date.now() - 1000 }]
+  });
+  await addRule({ domain: 'close.example' }, api);
+  await updateSettings({ modeCloseLastTab: false, modeBrowserClose: true }, api);
+  const sw = createCoordinator({ customChrome: api });
+  sw.registerListeners();
+  await sw.ensureReady();
+  await api.__test.emitTabRemoved(10, { windowId: 1, isWindowClosing: true });
+  await api.__test.emitWindowRemoved(1);
+  assert.equal(api.__test.getHistory().length, 1);
+  await api.__test.emitTabRemoved(20, { windowId: 2, isWindowClosing: true });
+  await api.__test.emitWindowRemoved(2);
+  assert.equal(api.__test.getHistory().length, 0);
+  assert.equal((await getLogs(api))[0].trigger, TRIGGER_REASONS.BROWSER_CLOSE);
+});
+
+test('editing a cleanup scope rotates its revision and discards its old tracking', async () => {
+  const url = 'https://old.example/';
+  const api = createMockChrome({ tabs: [{ id: 11, windowId: 1, url }] });
+  const { rule } = await addRule({ domain: 'old.example' }, api);
+  await createCoordinator({ customChrome: api }).ensureReady();
+  assert.ok(api.__test.getLocalRaw().sc_session_dirty[rule.id]);
+  const changed = await updateRule(rule.id, { domain: 'new.example' }, api);
+  assert.ok(changed.rule.scopeRevision);
+  assert.equal(api.__test.getLocalRaw().sc_session_dirty[rule.id], undefined);
+  assert.equal(api.__test.getLocalRaw().sc_observed_origins[rule.id], undefined);
+});
+
+test('logging persists only approved error codes and does not keep a new summary while off', async () => {
+  const api = createMockChrome();
+  const safe = await recordCleanupResult({
+    domain: 'log.example', errorCode: 'CACHE_FAILED', errorMessage: 'unstructured browser error'
+  }, api);
+  assert.equal(safe.errorCode, 'CACHE_FAILED');
+  assert.equal(safe.errorMessage, undefined);
+  assert.equal((await getLastSummary(api)).errorCode, 'CACHE_FAILED');
+  await updateSettings({ loggingEnabled: false }, api);
+  await recordCleanupResult({ domain: 'log.example', errorCode: 'HISTORY_FAILED' }, api);
+  assert.equal(await getLastSummary(api), null);
+  assert.equal(api.__test.getLocalRaw().sc_last_summary, null);
+  assert.equal((await getLogs(api)).length, 1);
 });
