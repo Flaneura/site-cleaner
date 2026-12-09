@@ -64,6 +64,8 @@ export async function scanMatchingHistoryForRule(
   const discoveredOrigins = new Set();
 
   let cursorEndTime = Date.now() + 60_000;
+  let scanComplete = false;
+  let skippedTimestamp = false;
 
   for (let page = 0; page < maxPages; page += 1) {
     const items = await api.history.search({
@@ -73,7 +75,9 @@ export async function scanMatchingHistoryForRule(
       maxResults: batchSize
     });
 
-    if (!Array.isArray(items) || items.length === 0) {
+    if (!Array.isArray(items)) throw new Error('Invalid history response');
+    if (items.length === 0) {
+      scanComplete = !skippedTimestamp;
       break;
     }
 
@@ -105,11 +109,13 @@ export async function scanMatchingHistoryForRule(
     }
 
     if (items.length < batchSize || minVisitTime === Infinity) {
+      scanComplete = items.length < batchSize && !skippedTimestamp;
       break;
     }
 
     if (newUnseenInBatch === 0) {
       // Every item in this full page had the exact same timestamp and was already inspected
+      skippedTimestamp = true;
       const nextEnd = minVisitTime - 0.001;
       if (nextEnd < 0) break;
       cursorEndTime = nextEnd;
@@ -120,7 +126,8 @@ export async function scanMatchingHistoryForRule(
 
   return {
     matchedUrls: Array.from(matchedUrls),
-    discoveredOrigins: Array.from(discoveredOrigins)
+    discoveredOrigins: Array.from(discoveredOrigins),
+    scanComplete
   };
 }
 
@@ -171,9 +178,10 @@ export async function cleanHistoryForRule(
     };
   }
 
+  let totalDeleted = 0;
+  let discoveredOrigins = [];
   try {
     let urlsToDelete = prefetchedUrls;
-    let discoveredOrigins = [];
 
     if (!Array.isArray(urlsToDelete)) {
       const scan = await scanMatchingHistoryForRule(rule, { customChrome: api, batchSize, maxPages });
@@ -187,12 +195,13 @@ export async function cleanHistoryForRule(
       return parsed && isHostnameMatchingRule(parsed.hostname, rule);
     });
     const firstPass = await deleteUrlsInBatches(urlsToDelete, api, canContinue);
-    let totalDeleted = firstPass.deletedCount;
+    totalDeleted = firstPass.deletedCount;
     const allErrors = [...firstPass.errors];
     let cancelled = Boolean(firstPass.cancelled);
 
     // Verification pass in case >batchSize entries shared an identical millisecond timestamp
-    if (!cancelled && urlsToDelete.length >= batchSize && firstPass.errors.length === 0) {
+    let verifiedComplete = false;
+    if (!cancelled && firstPass.errors.length === 0) {
       const verifyScan = await scanMatchingHistoryForRule(rule, {
         customChrome: api,
         batchSize,
@@ -209,20 +218,27 @@ export async function cleanHistoryForRule(
         totalDeleted += secondPass.deletedCount;
         allErrors.push(...secondPass.errors);
       }
+      if (!cancelled && allErrors.length === 0) {
+        const finalScan = verifyScan.matchedUrls.length === 0 ? verifyScan : await scanMatchingHistoryForRule(rule, {
+          customChrome: api, batchSize, maxPages: Math.max(2, Math.floor(maxPages / 4))
+        });
+        verifiedComplete = finalScan.scanComplete && finalScan.matchedUrls.length === 0;
+        for (const origin of finalScan.discoveredOrigins) if (!discoveredOrigins.includes(origin)) discoveredOrigins.push(origin);
+      }
     }
 
     return {
-      ok: !cancelled && allErrors.length === 0,
+      ok: !cancelled && allErrors.length === 0 && verifiedComplete,
       cancelled,
       deletedCount: totalDeleted,
       discoveredOrigins,
-      errorMessage: allErrors.length > 0 ? allErrors[0] : null
+      errorMessage: allErrors.length > 0 ? allErrors[0] : (!verifiedComplete && !cancelled ? 'History verification incomplete' : null)
     };
   } catch (err) {
     return {
       ok: false,
-      deletedCount: 0,
-      discoveredOrigins: [],
+      deletedCount: totalDeleted,
+      discoveredOrigins,
       errorMessage: err?.message || String(err)
     };
   }
@@ -388,8 +404,9 @@ export async function executeRuleCleanup(
     return skippedLog;
   }
 
-  function cancelled(deletedHistoryCount = 0, cacheStatus = CACHE_STATUS.SKIPPED_DISABLED) {
-    return { status: TASK_STATUS.SKIPPED, cacheStatus, deletedHistoryCount, errorCode: 'RULE_CHANGED' };
+  async function cancelled(deletedHistoryCount = 0, cacheStatus = CACHE_STATUS.SKIPPED_DISABLED) {
+    return recordCleanupResult({ domain: rule.domain, trigger, status: deletedHistoryCount > 0 || cacheStatus === CACHE_STATUS.CLEANED
+      ? TASK_STATUS.PARTIAL : TASK_STATUS.SKIPPED, cacheStatus, deletedHistoryCount, errorCode: 'RULE_CHANGED' }, api);
   }
   if (canContinue && !(await canContinue())) return cancelled();
 
@@ -489,7 +506,7 @@ export async function executeRuleCleanup(
           if (lateCacheRes.ok && lateCacheRes.cleanedOrigins.length > 0) {
             cacheRes = {
               ok: cacheRes.ok,
-              cacheStatus: CACHE_STATUS.CLEANED,
+              cacheStatus: cacheRes.ok ? CACHE_STATUS.CLEANED : CACHE_STATUS.FAILED,
               cleanedOrigins: [...cacheRes.cleanedOrigins, ...lateCacheRes.cleanedOrigins],
               errorMessage: cacheRes.errorMessage
             };
@@ -521,7 +538,7 @@ export async function executeRuleCleanup(
   let overallStatus;
   if (succeededStepsCount === enabledStepsCount) {
     overallStatus = TASK_STATUS.SUCCESS;
-  } else if (succeededStepsCount > 0) {
+  } else if (succeededStepsCount > 0 || deletedHistoryCount > 0) {
     overallStatus = TASK_STATUS.PARTIAL;
   } else {
     overallStatus = hasFailure ? TASK_STATUS.FAILED : TASK_STATUS.SKIPPED;

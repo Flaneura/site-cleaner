@@ -16,6 +16,7 @@ import {
   exportConfiguration,
   getLogs,
   getRules,
+  getRuleRevision,
   getSettings,
   importConfiguration,
   updateRule,
@@ -248,6 +249,7 @@ function renderRulesTable() {
         const res = await chrome.runtime.sendMessage({
           type: 'SC_CLEAN_RULE',
           ruleId: rule.id,
+          expectedRevision: getRuleRevision(rule),
           trigger: TRIGGER_REASONS.MANUAL_RULE
         });
         const outcome = formatSingleCleanupOutcome(res, t);
@@ -488,8 +490,27 @@ els.fileImportInput.addEventListener('change', async () => {
   if (!file) return;
 
   try {
+    if (file.size > 2 * 1024 * 1024) {
+      showToast(state.t('err_IMPORT_TOO_LARGE'), true);
+      return;
+    }
     const text = await file.text();
     const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed?.rules) || parsed.rules.length > 5000) {
+      showToast(state.t('err_INVALID_IMPORT_FORMAT'), true);
+      return;
+    }
+    const changes = parsed.rules.slice(0, 20).map((rule) => {
+      const domain = String(rule?.domain ?? '').slice(0, 253);
+      return domain + ' | ' + (rule?.enabled === true ? 'ON' : 'OFF') +
+        ' | ' + (rule?.includeSubdomains === true ? '+ subdomains' : 'exact') +
+        ' | history: ' + String(rule?.cleanHistory) + ' | cache: ' + String(rule?.cleanCache);
+    }).join('\n');
+    const settings = ['globalEnabled', 'modeCloseLastTab', 'modeLeaveSite', 'modeBrowserClose', 'loggingEnabled']
+      .filter((key) => Object.hasOwn(parsed.settings || {}, key))
+      .map((key) => key + ': ' + String(parsed.settings[key])).join('\n');
+    if (!window.confirm(state.t('confirmImportScope', { count: parsed.rules.length, mode: state.pendingImportMode }) +
+        '\n\n' + changes + (parsed.rules.length > 20 ? '\n…' : '') + '\n\n' + settings)) return;
     const res = await importConfiguration(parsed, { mode: state.pendingImportMode });
     if (!res.ok) {
       if (res.errorCode === 'INVALID_RULE_IN_IMPORT' && res.invalidDomain) {

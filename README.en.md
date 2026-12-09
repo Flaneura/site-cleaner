@@ -4,7 +4,7 @@
 
 Site Cleaner is a lightweight, local-only Chrome extension (Manifest V3) that clears browsing history and HTTP cache for websites you choose. It does not remove cookies, saved passwords, or site storage, so it does not intentionally sign you out.
 
-Current version: **v0.1.1**
+Current version: **v0.1.2**
 
 ## What it does
 
@@ -38,7 +38,7 @@ The extension has no third-party runtime dependencies. The source is in `extensi
 ```sh
 npm test          # Unit tests and static security checks
 npm run test:e2e  # Real Chrome tests using a separate, temporary profile
-npm run pack      # Build dist/SiteCleaner-v0.1.1.zip
+npm run pack      # Build dist/SiteCleaner-v0.1.2.zip
 ```
 
 - [Security audit](./docs/SECURITY_AUDIT.md)
