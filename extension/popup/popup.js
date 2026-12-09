@@ -12,6 +12,7 @@ import {
   addRule,
   getLastSummary,
   getRules,
+  getRuleRevision,
   getSettings,
   updateRule,
   updateSettings
@@ -227,9 +228,11 @@ els.btnCleanCurrent.addEventListener('click', async () => {
     || null;
 
   if (activeRule) {
+    if (activeRule.includeSubdomains && !window.confirm(state.t('confirmParentScope', { domain: activeRule.domain }))) return;
     await runManualCleanup({
       type: 'SC_CLEAN_RULE',
       ruleId: activeRule.id,
+      expectedRevision: getRuleRevision(activeRule),
       extraOrigin: state.currentTabInfo.origin,
       trigger: TRIGGER_REASONS.MANUAL_CURRENT
     });

@@ -185,6 +185,7 @@ test('storage CRUD, duplicate prevention, log sanitization, and config import/ex
   assert.equal(Object.prototype.hasOwnProperty.call(exported, 'logs'), false);
 
   const importRes = await importConfiguration({
+    schemaVersion: 1,
     rules: [
       { domain: 'alpha.org', enabled: true, includeSubdomains: true, cleanHistory: true, cleanCache: false },
       { domain: 'example.com', enabled: true, includeSubdomains: false, cleanHistory: true, cleanCache: true }

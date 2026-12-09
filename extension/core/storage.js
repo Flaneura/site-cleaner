@@ -138,8 +138,15 @@ export async function updateSettings(patch, customChrome) {
     const data = await local.get(STORAGE_KEYS.SETTINGS);
     const current = sanitizeSettings(data[STORAGE_KEYS.SETTINGS]);
     const updated = sanitizeSettings({ ...current, ...patch });
-    await local.set({ [STORAGE_KEYS.SETTINGS]: updated,
-      ...(!updated.loggingEnabled && { [STORAGE_KEYS.LAST_SUMMARY]: null }) });
+    const updates = { [STORAGE_KEYS.SETTINGS]: updated,
+      ...(!updated.loggingEnabled && { [STORAGE_KEYS.LAST_SUMMARY]: null }) };
+    if (!updated.globalEnabled) {
+      updates[STORAGE_KEYS.TAB_STATE] = {};
+      updates[STORAGE_KEYS.SESSION_DIRTY] = {};
+    } else if (!updated.modeBrowserClose) {
+      updates[STORAGE_KEYS.SESSION_DIRTY] = {};
+    }
+    await local.set(updates);
     return updated;
   }, customChrome);
 }
@@ -200,6 +207,7 @@ export async function addRule(input, customChrome) {
       return { ok: false, errorCode: 'NO_CLEAN_TARGET_SELECTED' };
     }
 
+    if (rules.length >= 5000) return { ok: false, errorCode: 'IMPORT_TOO_LARGE' };
     rules.push(newRule);
     const updates = { [STORAGE_KEYS.RULES]: rules };
 
@@ -220,7 +228,7 @@ export async function addRule(input, customChrome) {
       }
     }
 
-    if (seedOrigins.length > 0) {
+    if (newRule.enabled && newRule.cleanCache && seedOrigins.length > 0) {
       const obsData = await local.get(STORAGE_KEYS.OBSERVED_ORIGINS);
       const obsMap = (obsData[STORAGE_KEYS.OBSERVED_ORIGINS] && typeof obsData[STORAGE_KEYS.OBSERVED_ORIGINS] === 'object')
         ? { ...obsData[STORAGE_KEYS.OBSERVED_ORIGINS] }
@@ -598,7 +606,7 @@ export async function importConfiguration(payload, { mode = 'merge' } = {}, cust
   if (!payload || typeof payload !== 'object') {
     return { ok: false, errorCode: 'INVALID_IMPORT_FORMAT' };
   }
-  if (!Array.isArray(payload.rules)) {
+  if (payload.schemaVersion !== 1 || !Array.isArray(payload.rules) || !['merge', 'replace'].includes(mode)) {
     return { ok: false, errorCode: 'INVALID_IMPORT_FORMAT' };
   }
   if (payload.rules.length > 5000) {
@@ -610,6 +618,9 @@ export async function importConfiguration(payload, { mode = 'merge' } = {}, cust
 
   for (const item of payload.rules) {
     if (!item || typeof item !== 'object' || typeof item.domain !== 'string') {
+      return { ok: false, errorCode: 'INVALID_RULE_IN_IMPORT' };
+    }
+    if (!['enabled', 'includeSubdomains', 'cleanHistory', 'cleanCache'].every((key) => typeof item[key] === 'boolean')) {
       return { ok: false, errorCode: 'INVALID_RULE_IN_IMPORT' };
     }
     const norm = normalizeDomainInput(item.domain);
@@ -637,6 +648,11 @@ export async function importConfiguration(payload, { mode = 'merge' } = {}, cust
     });
   }
 
+  if (payload.settings !== undefined && (!payload.settings || typeof payload.settings !== 'object' || Array.isArray(payload.settings) ||
+      ['globalEnabled', 'modeCloseLastTab', 'modeLeaveSite', 'modeBrowserClose', 'loggingEnabled'].some((key) =>
+        Object.hasOwn(payload.settings, key) && typeof payload.settings[key] !== 'boolean'))) {
+    return { ok: false, errorCode: 'INVALID_IMPORT_FORMAT' };
+  }
   return withStorageLock(async () => {
     const local = getLocalArea(customChrome);
     const existingRules = await getRules(customChrome);
@@ -691,6 +707,7 @@ export async function importConfiguration(payload, { mode = 'merge' } = {}, cust
       nextRules = Array.from(byDomain.values());
     }
 
+    if (nextRules.length > 5000) return { ok: false, errorCode: 'IMPORT_TOO_LARGE' };
     const updates = {
       [STORAGE_KEYS.RULES]: nextRules
     };
@@ -702,6 +719,8 @@ export async function importConfiguration(payload, { mode = 'merge' } = {}, cust
         ...payload.settings
       });
       if (!updates[STORAGE_KEYS.SETTINGS].loggingEnabled) updates[STORAGE_KEYS.LAST_SUMMARY] = null;
+      if (!updates[STORAGE_KEYS.SETTINGS].globalEnabled) updates[STORAGE_KEYS.TAB_STATE] = {};
+      if (!updates[STORAGE_KEYS.SETTINGS].globalEnabled || !updates[STORAGE_KEYS.SETTINGS].modeBrowserClose) updates[STORAGE_KEYS.SESSION_DIRTY] = {};
     }
 
     await local.set(updates);
